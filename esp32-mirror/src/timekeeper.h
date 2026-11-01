@@ -12,7 +12,10 @@ bool timeSyncAtBoot(bool forcePortal);
 void timeZoneBegin();
 const char *timeZoneCity();    // e.g. "London", for the Settings tile
 
-bool timeIsSet();       // true once NTP has set a plausible time
+bool timeIsSet();       // true once the clock has a plausible time (maybe an estimate)
+bool clockTrusted();    // set, and confirmed by NTP rather than restored at boot
+void clockRestore();    // at boot: no clock (power was lost) -> start from the saved time
+void clockSaveTick();   // call often: saves the time every CLOCK_SAVE_MS
 time_t nowEpoch();      // current epoch seconds (0-ish if never synced)
 
 // On-demand WiFi using the SAVED credentials (shared by NTP + cloud sync).
@@ -20,10 +23,13 @@ time_t nowEpoch();      // current epoch seconds (0-ish if never synced)
 bool wifiConnect(uint32_t timeoutMs);
 void wifiOff();
 const char *wifiSavedSsid();   // network saved by the setup portal ("" if none)
+int wifiLastRssi();            // dBm at the last connection; 0 if that attempt failed
 
 // If the clock isn't set yet and WiFi is up, kick an NTP sync (up to waitMs).
 // Lets a later cloud sync backfill the time when boot had no network.
 void ntpEnsure(uint32_t waitMs);
+// WiFi up, ntpEnsure, WiFi off (blocking). True if the clock is set afterwards.
+bool clockRetry();
 
 // The phone page the setup network serves: first setup (Wi-Fi + account + time
 // zone), or opened from Settings to sign in or to change the time zone.

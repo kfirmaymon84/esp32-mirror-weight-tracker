@@ -16,6 +16,9 @@
 // ── Presence detection (VL53L0X) ────────────────────────────────────────────
 #define PRESENCE_MM      900   // closer than this = someone is here
 #define PRESENCE_CLEAR_MM 1100 // must exceed this to count as "gone" (hysteresis)
+// Presence holds off background sync this long at most: a wall or shelf inside
+// PRESENCE_MM reads as someone who never leaves, which must not stop sync forever.
+#define PRESENCE_SYNC_HOLD_MS 300000
 
 // ── Reading validation (reject other household members) ─────────────────────
 // A reading is accepted if it's within `tolerance` of your recent baseline,
@@ -40,6 +43,9 @@
 // During quiet hours the ToF does NOT wake the display; a touch always does.
 
 // ── WiFi ─────────────────────────────────────────────────────────────────────
+#define CLOCK_SAVE_MS 3600000UL   // how often the time is saved, for after a power cut
+#define WIFI_RSSI_GOOD -60   // dBm at or above this: 3 bars on the Home Wi-Fi symbol
+#define WIFI_RSSI_FAIR -70   // at or above this: 2 bars; weaker: 1
 // Credentials are provisioned via WiFiManager's captive portal (no hardcoding).
 // First boot with no saved network (or holding a finger on the touch screen at
 // power-on) opens an access point named below; join it with a phone to pick WiFi.

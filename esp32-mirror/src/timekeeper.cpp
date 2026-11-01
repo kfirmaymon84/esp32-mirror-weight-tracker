@@ -4,7 +4,10 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <esp_attr.h>
+#include <esp_sntp.h>
 #include <esp_wifi.h>
+#include <sys/time.h>
 
 #include "cloud.h"
 #include "config.h"
@@ -203,15 +206,64 @@ bool phonePortal(PortalKind kind, std::function<bool()> tick, bool *tzChanged) {
 
 bool timeIsSet() { return time(nullptr) > 1700000000; }  // after ~2023-11
 
+// The clock stops when power is lost and these boards have no battery, so the
+// time is saved now and then and restored at boot as an estimate (behind by the
+// outage) until NTP confirms it. The mark survives a restart, like the clock.
+static const uint32_t EST_MAGIC = 0x45535431;
+RTC_NOINIT_ATTR static uint32_t s_estMark;
+static volatile bool s_estimated = false;
+
+bool clockTrusted() { return timeIsSet() && !s_estimated; }
+
+void clockRestore() {
+  sntp_set_time_sync_notification_cb([](struct timeval *) {
+    s_estimated = false;
+    s_estMark = 0;
+  });
+  if (timeIsSet()) {                       // survived the restart
+    s_estimated = s_estMark == EST_MAGIC;
+    return;
+  }
+  Preferences p;
+  p.begin("time", false);
+  uint32_t saved = p.isKey("last") ? p.getUInt("last", 0) : 0;
+  p.end();
+  if (saved < 1700000000UL) return;
+  struct timeval tv = {(time_t)saved, 0};
+  settimeofday(&tv, nullptr);
+  s_estimated = true;
+  s_estMark = EST_MAGIC;
+  Serial.printf("[time] clock restored from the saved time (%u)\n", (unsigned)saved);
+}
+
+void clockSaveTick() {
+  static uint32_t lastSaveMs = 0;
+  static bool saved = false;
+  if (!timeIsSet() || (saved && millis() - lastSaveMs < CLOCK_SAVE_MS)) return;
+  Preferences p;
+  p.begin("time", false);
+  p.putUInt("last", (uint32_t)time(nullptr));
+  p.end();
+  saved = true;
+  lastSaveMs = millis();
+}
+
 time_t nowEpoch() { return time(nullptr); }
 
+static int s_lastRssi = 0;
+
+int wifiLastRssi() { return s_lastRssi; }
+
 bool wifiConnect(uint32_t timeoutMs) {
-  if (WiFi.status() == WL_CONNECTED) return true;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin();  // reconnect using credentials saved by WiFiManager
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(200);
-  return WiFi.status() == WL_CONNECTED;
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin();  // reconnect using credentials saved by WiFiManager
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < timeoutMs) delay(200);
+  }
+  bool ok = WiFi.status() == WL_CONNECTED;
+  s_lastRssi = ok ? WiFi.RSSI() : 0;
+  return ok;
 }
 
 void wifiOff() {
@@ -220,12 +272,19 @@ void wifiOff() {
 }
 
 void ntpEnsure(uint32_t waitMs) {
-  if (timeIsSet()) return;
+  if (clockTrusted()) return;
   if (WiFi.status() != WL_CONNECTED) return;
   configTzTime(tzPosix(), "pool.ntp.org", "time.google.com", "time.windows.com");
   uint32_t t0 = millis();
-  while (!timeIsSet() && millis() - t0 < waitMs) delay(200);
-  if (timeIsSet()) Serial.println("[time] clock backfilled via NTP");
+  while (!clockTrusted() && millis() - t0 < waitMs) delay(200);
+  if (clockTrusted()) Serial.println("[time] clock backfilled via NTP");
+}
+
+bool clockRetry() {
+  if (wifiConnect(12000)) ntpEnsure(4000);
+  else Serial.println("[time] WiFi unavailable, clock still unset");
+  wifiOff();
+  return clockTrusted();
 }
 
 bool timeSyncAtBoot(bool forcePortal) {
@@ -261,6 +320,7 @@ bool timeSyncAtBoot(bool forcePortal) {
     }
     connected = wm.autoConnect(WIFI_AP_NAME);
     if (connected) {
+      s_lastRssi = WiFi.RSSI();
       strlcpy(savedSsid, WiFi.SSID().c_str(), sizeof(savedSsid));
       tz.apply();                            // before NTP, so the clock shows local time
       if (cloudAvailable()) applyAccount(acct);
@@ -284,8 +344,8 @@ bool timeSyncAtBoot(bool forcePortal) {
   configTzTime(tzPosix(), "pool.ntp.org", "time.google.com", "time.windows.com");
 
   uint32_t t1 = millis();
-  while (!timeIsSet() && millis() - t1 < 8000) delay(200);
-  bool ok = timeIsSet();
+  while (!clockTrusted() && millis() - t1 < 8000) delay(200);
+  bool ok = clockTrusted();
 
   wifiOff();  // free the radio for BLE; the RTC keeps time
 

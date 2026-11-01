@@ -13,6 +13,7 @@ static Reading ring[HISTORY_MAX];
 static int count = 0;   // number of valid entries in ring (<= HISTORY_MAX)
 static int head = 0;    // index of oldest entry when full (ring buffer start)
 static float trend[HISTORY_MAX];  // EWMA per reading, logical order (0 = oldest)
+static bool s_undated = false;    // the log holds readings waiting for a date
 
 static void ringPush(uint32_t ts, float kg) {
   if (count < HISTORY_MAX) {
@@ -75,16 +76,19 @@ void historyReload() {
   }
   // Sort by timestamp ascending — readings (after a cloud pull) may be
   // unordered; the graph and one-per-day logic expect chronological order.
-  // On a fresh reload head==0, so entries live in ring[0..count-1].
+  // On a fresh reload head==0, so entries live in ring[0..count-1]. Undated
+  // readings (ts 0) stay newest: they are waiting for the clock, not old.
+  auto order = [](uint32_t ts) { return ts ? ts : UINT32_MAX; };
   for (int i = 1; i < count; i++) {
     Reading key = ring[i];
     int j = i - 1;
-    while (j >= 0 && ring[j].ts > key.ts) {
+    while (j >= 0 && order(ring[j].ts) > order(key.ts)) {
       ring[j + 1] = ring[j];
       j--;
     }
     ring[j + 1] = key;
   }
+  s_undated = count > 0 && ring[count - 1].ts == 0;
   computeTrend();
   Serial.printf("[hist] loaded %d readings\n", count);
 }
@@ -106,51 +110,75 @@ static bool sameDay(uint32_t a, uint32_t b) {
   return A.tm_year == B.tm_year && A.tm_yday == B.tm_yday;
 }
 
+// Written aside and renamed, so a power cut mid-write can't cost the whole log.
 static void rewriteFile() {
-  File f = LittleFS.open(PATH, "w");
+  const char *tmp = "/history.new";
+  File f = LittleFS.open(tmp, "w");
   if (!f) return;
   for (int i = 0; i < count; i++) {
     Reading r = ringGet(i);
     f.printf("%u,%.2f\n", (unsigned)r.ts, r.kg);
   }
   f.close();
+  if (!LittleFS.rename(tmp, PATH)) {
+    LittleFS.remove(PATH);
+    LittleFS.rename(tmp, PATH);
+  }
 }
 
 // When the latest reading was taken without a clock (ts 0) during THIS boot:
-// millis() at that moment, so it can be dated once NTP sets the clock.
+// millis() at that moment, so it can get its real time once NTP sets the clock.
 static uint32_t s_unclockedMs = 0;
 
-void historyDateUnclocked(uint32_t now) {
-  if (!s_unclockedMs || now < 1700000000UL || !count) return;
-  int idx = (count < HISTORY_MAX) ? (count - 1) : ((head + count - 1) % HISTORY_MAX);
-  if (ring[idx].ts == 0) {
-    ring[idx].ts = now - (millis() - s_unclockedMs) / 1000;
-    rewriteFile();
-    computeTrend();
+uint32_t historySpreadTs(uint32_t from, uint32_t now, int k, int n) {
+  if (from < 1700000000UL || from >= now) return now - (n - k) * 60;
+  return from + (uint64_t)(now - from) * (k + 1) / (n + 1);
+}
+
+uint32_t historyLastDated() {
+  for (int i = count - 1; i >= 0; i--)
+    if (ringGet(i).ts) return ringGet(i).ts;
+  return 0;
+}
+
+bool historyDateUnclocked(uint32_t now) {
+  if (!s_undated || now < 1700000000UL) return false;
+  int n = 0;
+  while (n < count && ringGet(count - 1 - n).ts == 0) n++;
+  if (n == 0) {                 // a dated reading landed after them: sort first
+    historyReload();
+    return false;
+  }
+  uint32_t from = n < count ? ringGet(count - 1 - n).ts : 0;
+  for (int k = 0; k < n; k++) {
+    int i = count - n + k;
+    int idx = (count < HISTORY_MAX) ? i : (head + i) % HISTORY_MAX;
+    ring[idx].ts = (k == n - 1 && s_unclockedMs) ? now - (millis() - s_unclockedMs) / 1000
+                                                 : historySpreadTs(from, now, k, n);
     Serial.printf("[hist] dated the unclocked reading %.2f kg @ %u\n", ring[idx].kg,
                   (unsigned)ring[idx].ts);
   }
   s_unclockedMs = 0;
+  rewriteFile();
+  historyReload();
+  return true;
 }
 
 void historyClear() {
   LittleFS.remove(PATH);
   count = 0;
   head = 0;
+  s_undated = false;
   s_unclockedMs = 0;
 }
 
 void historyAdd(uint32_t ts, float kg) {
   s_unclockedMs = ts ? 0 : (millis() ? millis() : 1);
+  if (!ts) s_undated = true;
   // One reading per day: a same-day weigh-in replaces the day's entry, keeping
-  // only the latest. When the clock isn't set (ts==0) we can't tell days apart,
-  // so consecutive unclocked readings also collapse onto the last one.
+  // only the latest. Without a clock days can't be told apart: keep every reading.
   bool replaceLast = false;
-  if (count > 0) {
-    uint32_t lastTs = ringGet(count - 1).ts;
-    if (lastTs < 1700000000UL && ts < 1700000000UL) replaceLast = true;  // both unclocked
-    else if (sameDay(lastTs, ts)) replaceLast = true;                    // same calendar day
-  }
+  if (count > 0) replaceLast = sameDay(ringGet(count - 1).ts, ts);
   if (replaceLast) {
     int idx = (count < HISTORY_MAX) ? (count - 1) : ((head + count - 1) % HISTORY_MAX);
     ring[idx] = {ts, kg};

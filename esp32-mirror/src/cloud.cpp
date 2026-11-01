@@ -210,8 +210,7 @@ static bool pendingFileExists() {
 
 // A reading taken before the clock was set (ts 0) is queued as "0,kg,ms,boot":
 // millis() when it was taken + this boot's id. Once NTP sets the clock in the
-// same boot it gets its real time. From an earlier boot it can't be dated, and
-// it is dropped from the upload (it stays in the local log).
+// same boot it gets its real time; from an earlier boot, an estimate.
 static uint32_t bootId() {
   static uint32_t id = 0;
   while (!id) id = esp_random();
@@ -305,15 +304,19 @@ int cloudFlush() {
   }
   ntpEnsure(4000);   // backfill the clock if boot had no network
 
-  // Date readings taken unclocked earlier in this boot (see cloudQueue); one
-  // from an earlier boot can't be dated and isn't uploaded.
-  uint32_t now = timeIsSet() ? (uint32_t)nowEpoch() : 0;
-  for (int i = 0; i < nq; i++) {
-    if (q[i].ts) continue;
-    if (now && q[i].boot == bootId()) q[i].ts = now - (millis() - q[i].ms) / 1000;
-    else if (q[i].boot != bootId()) {
-      Serial.printf("[cloud] %.2f kg has no date (taken before a restart): not uploaded\n", q[i].kg);
-      q[i].kg = 0;                          // dropped below
+  // Date readings taken unclocked (see cloudQueue): the local log holds its
+  // undated ones until this runs, so historyLastDated() is the last known time.
+  // No clock yet: they wait for the next flush.
+  uint32_t now = clockTrusted() ? (uint32_t)nowEpoch() : 0;
+  if (now) {
+    uint32_t from = historyLastDated();
+    int nOld = 0, k = 0;
+    for (int i = 0; i < nq; i++)
+      if (!q[i].ts && q[i].boot != bootId()) nOld++;
+    for (int i = 0; i < nq; i++) {
+      if (q[i].ts) continue;
+      if (q[i].boot == bootId()) q[i].ts = now - (millis() - q[i].ms) / 1000;
+      else q[i].ts = historySpreadTs(from, now, k++, nOld);
     }
   }
 

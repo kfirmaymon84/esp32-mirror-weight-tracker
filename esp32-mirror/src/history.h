@@ -17,9 +17,13 @@ void historyAdd(uint32_t ts, float kg);
 
 int historyCount();
 void historyClear();                 // forget every reading (file + RAM), e.g. sign-out
-// Once the clock is set: give the latest reading, if it was taken unclocked
-// earlier in this boot, its real time (now minus the time since it was taken).
-void historyDateUnclocked(uint32_t now);
+// Once the clock is set: date the readings taken without one. The latest, if
+// from this boot, gets its real time; the rest are estimates, spread evenly
+// between the last dated reading and now. True if any changed.
+bool historyDateUnclocked(uint32_t now);
+// Estimated time of undated reading k of n, taken between `from` and `now`.
+uint32_t historySpreadTs(uint32_t from, uint32_t now, int k, int n);
+uint32_t historyLastDated();         // newest reading with a date (0 if none)
 Reading historyAt(int i);            // 0 = oldest kept
 Reading historyLast();               // most recent (valid only if count>0)
 

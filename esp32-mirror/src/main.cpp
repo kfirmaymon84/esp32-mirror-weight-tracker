@@ -232,6 +232,7 @@ static const uint32_t MEASURE_IDLE_MS = 8000;   // no scale events → leave Mea
 
 static char statusStr[24] = "Booting";
 static bool present = false;
+static uint32_t presentSinceMs = 0;   // when `present` last turned on
 static float liveKg = -1;       // last live value
 static int liveState = 0;       // 0 none, 1 live, 2 stable
 static float liveHist[5];       // recent live values → stability bars
@@ -650,6 +651,20 @@ static void icon(int id, int x, int y, int size, uint16_t fg, uint16_t bg) {
   vecDraw(v, x, y, size, size, bg);
 }
 
+// IC_WIFI with `bars` (1-3) of its arcs lit, the rest in `dim`.
+static void wifiSignalIcon(int x, int y, int size, int bars, uint16_t fg, uint16_t dim,
+                           uint16_t bg) {
+  Vec v(size / 24.0f, x, y, fg);
+  v.col = bars >= 3 ? fg : dim;
+  v.arc(12, 20.18f, 15, 318.2f, 83.6f, 2);
+  v.col = bars >= 2 ? fg : dim;
+  v.arc(12, 20.1f, 10, 319.5f, 81, 2);
+  v.col = fg;
+  v.arc(12, 20, 5, 323.1f, 73.8f, 2);
+  v.disc(12, 19.5f, 1.5f);
+  vecDraw(v, x, y, size, size, bg);
+}
+
 // The rail logo: a small halo ring (22 px).
 static void drawLogo(int x, int y) {
   Vec v(1, x, y, C_LINE);
@@ -761,6 +776,9 @@ static bool localTm(time_t t, struct tm &tm) {
   localtime_r(&t, &tm);
   return true;
 }
+// A clock showing an estimate (not confirmed yet) is amber, whatever it usually is.
+static uint16_t clockColor(uint16_t c) { return timeIsSet() && !clockTrusted() ? C_AMBER : c; }
+
 static void fmtHM(time_t t, char *out, size_t n) {
   struct tm tm;
   if (localTm(t, tm)) snprintf(out, n, "%02d:%02d", tm.tm_hour, tm.tm_min);
@@ -844,11 +862,16 @@ static void drawHomeClock() {
   useFont(F_O18);
   int slot = tft.textWidth("00:00") + 2;
   homeClockX = HOME_COL_R - slot;
-  text(hm, HOME_COL_R, 25, MR_DATUM, C_TEXT, C_INK, slot);
+  text(hm, HOME_COL_R, 25, MR_DATUM, clockColor(C_TEXT), C_INK, slot);
 }
 static void drawHomeWifi() {
   if (!wifiSavedSsid()[0]) return;     // never set up: no icon
-  icon(IC_WIFI, homeClockX - 10 - 16, 17, 16, syncing ? C_CYAN : C_TEXT2, C_INK);
+  // Wi-Fi is off between syncs, so this is the signal of the last connection.
+  int rssi = wifiLastRssi();
+  int bars = rssi >= WIFI_RSSI_GOOD ? 3 : rssi >= WIFI_RSSI_FAIR ? 2 : 1;
+  bool failed = rssi == 0;             // the last connection attempt failed
+  wifiSignalIcon(homeClockX - 10 - 16, 17, 16, failed ? 3 : bars,
+                 syncing ? C_CYAN : failed ? C_AMBER : C_TEXT2, C_TRACK, C_INK);
 }
 
 // Ring + everything inside it.
@@ -1465,7 +1488,7 @@ static void drawMeasureClock() {
   char hm[8];
   fmtHM(nowEpoch(), hm, sizeof(hm));
   useFont(F_O18);
-  text(hm, SCR_W - 20, 24, MR_DATUM, C_TEXT, C_INK, tft.textWidth("00:00") + 2);
+  text(hm, SCR_W - 20, 24, MR_DATUM, clockColor(C_TEXT), C_INK, tft.textWidth("00:00") + 2);
 }
 
 // Comet: three overlapping arcs (fading cyan tail, mint head) chasing round.
@@ -1703,7 +1726,7 @@ static void drawNightClock() {
   char hm[8];
   fmtHM(nowEpoch(), hm, sizeof(hm));
   useFont(F_O60L);
-  text(hm, 240, 154, C_BASELINE, C_NIGHT, C_INK, tft.textWidth("00:00") + 4);
+  text(hm, 240, 154, C_BASELINE, clockColor(C_NIGHT), C_INK, tft.textWidth("00:00") + 4);
 }
 
 static void drawNight() {
@@ -2213,7 +2236,8 @@ static void displaySleep() {
 // Show a final reading on the Result screen; save = store + queue it for sync
 // (false for a repeat of the reading just saved: shown again, not stored twice).
 static void recordStable(float kg, bool save = true) {
-  uint32_t ts = timeIsSet() ? (uint32_t)nowEpoch() : 0;
+  // On an estimated clock it stays undated, to get its real time from NTP later.
+  uint32_t ts = clockTrusted() ? (uint32_t)nowEpoch() : 0;
   resultBegin(kg, ts);
   if (save) {
     historyAdd(ts, kg);
@@ -2291,13 +2315,15 @@ static void stopOtaMode() {
 // Health readout — serial and (during OTA mode) the web page.
 static void diagPrint() {
   Serial.printf("[diag] fw=%s board=%s up=%lus heap=%u min=%u readings=%d last=%.2f "
-                "scale=%s cloud=%s wifi=%d rssi=%d lastPull=%d\n",
+                "scale=%s cloud=%s wifi=%d rssi=%d lastPull=%d pending=%d clock=%d quiet=%d "
+                "present=%d\n",
                 FW_VERSION, BOARD_NAME, (unsigned long)(millis() / 1000),
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                 historyCount(), historyCount() ? historyLast().kg : 0.0,
                 Scale::learnedMac()[0] ? Scale::learnedMac() : "auto",
                 cloudConfigured() ? cloudEmail() : cloudAvailable() ? "signed out" : "off",
-                WiFi.status() == WL_CONNECTED, (int)WiFi.RSSI(), lastPullN);
+                WiFi.status() == WL_CONNECTED, (int)WiFi.RSSI(), lastPullN,
+                cloudPendingCount(), timeIsSet() ? (clockTrusted() ? 1 : 2) : 0, quietHours(), present);
 }
 
 static String diagHtml() {
@@ -2720,6 +2746,10 @@ void setup() {
   tft.setSwapBytes(true);       // pushImage takes native RGB565 buffers
   tft.fillScreen(C_INK);
   backlightBegin();
+  timeZoneBegin();              // local days for the history's trend, even before NTP
+  clockRestore();               // no clock after a power cut: start from the saved time
+  // Stay dim from the start of a night-time restart (crash, update, power cut).
+  if (quietHours()) backlight(BL_NIGHT_USE);
   lastWakeMs = millis();
   calLoad();                    // board default, or the user's saved calibration
 
@@ -2736,7 +2766,6 @@ void setup() {
   // Show the Wi-Fi setup screen (QR + steps) when the captive portal opens.
   setWifiPortalCallback([](const char *ap, PortalKind kind) { drawSetup(ap, kind); });
 
-  timeZoneBegin();  // local days for the history's trend, even before NTP
   historyBegin();   // mounts the filesystem (a setup-page sign-in may clear the log)
   cloudBegin();     // the saved account (its email prefills the setup page)
   timeSyncAtBoot(forcePortal);
@@ -2961,7 +2990,10 @@ void loop() {
         bool was = present;
         if (!present && mm < PRESENCE_MM) present = true;
         else if (present && mm > PRESENCE_CLEAR_MM) present = false;
-        if (present != was) Serial.printf("[tof] %s (%d mm)\n", present ? "present" : "gone", mm);
+        if (present != was) {
+          if (present) presentSinceMs = millis();
+          Serial.printf("[tof] %s (%d mm)\n", present ? "present" : "gone", mm);
+        }
         if (present && !quietHours()) displayWake();  // keep awake while present
       }
     }
@@ -2970,7 +3002,9 @@ void loop() {
   // Clock: redraw when the minute changes; a new day refreshes Home's labels.
   if (timeIsSet()) {
     time_t t = nowEpoch();
-    historyDateUnclocked((uint32_t)t);   // no-op unless a reading awaits its date
+    // No-op unless one awaits its date; a queued one is dated by the upload first.
+    clockSaveTick();
+    if (clockTrusted() && !cloudHasPending() && historyDateUnclocked((uint32_t)t)) contentDirty = true;
     struct tm tm;
     localtime_r(&t, &tm);
     if (tm.tm_min != lastMinute) {
@@ -3032,7 +3066,8 @@ void loop() {
   static uint32_t lastSyncMs = 0;
   static uint32_t syncBackoffMs = 20000;   // grows on failure, resets on success
   bool recentWeigh = (lastWeighMs != 0 && millis() - lastWeighMs < 20000);
-  bool busy = (strcmp(statusStr, "Reading") == 0) || present || recentWeigh ||
+  bool presentHold = present && millis() - presentSinceMs < PRESENCE_SYNC_HOLD_MS;
+  bool busy = (strcmp(statusStr, "Reading") == 0) || presentHold || recentWeigh ||
               mode != MODE_RAIL;
   bool settingsDue = setDirty && cloudConfigured();
   if ((cloudHasPending() || settingsDue) && !busy && (millis() - lastSyncMs > syncBackoffMs)) {
@@ -3049,6 +3084,17 @@ void loop() {
     syncing = false;
     if (displayOn && mode == MODE_RAIL && screen == SCR_HOME) drawHomeWifi();
     if (displayOn && mode == MODE_RAIL && screen == SCR_SETTINGS) drawSettingTile(MI_SYNC);
+  }
+
+  // No confirmed clock (boot had no network): keep trying, since quiet hours and
+  // reading dates depend on it. An upload above backfills it too, so only when none waits.
+  static uint32_t lastClockTryMs = 0;
+  static uint32_t clockBackoffMs = 60000;
+  if (!clockTrusted() && !cloudHasPending() && wifiSavedSsid()[0] && !busy &&
+      millis() - lastClockTryMs > clockBackoffMs) {
+    if (!clockRetry()) { clockBackoffMs *= 3; if (clockBackoffMs > 900000) clockBackoffMs = 900000; }
+    lastClockTryMs = millis();
+    if (displayOn && mode == MODE_RAIL && screen == SCR_HOME) drawHomeWifi();
   }
 
   // Online update: overnight (otaWindowOpen), at most every 12 h (1 h after a

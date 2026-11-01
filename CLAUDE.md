@@ -43,14 +43,16 @@ Two LCDWiki all-in-one boards, ESP32-32E (WROOM-32E), CH340 USB serial:
   datasheet, LED R4/G17/B16, amp always on, I2C 21/22.
 - Both: 480×320 in rotation 1, `min_spiffs` partitions (two OTA slots).
 - Distance sensor wakes the display within 90 cm (clears at 110 cm); a board on
-  a desk usually sees "someone present" and so never looks idle.
+  a desk usually sees "someone present" and so never looks idle (presence holds
+  off background sync for 5 minutes at most, `PRESENCE_SYNC_HOLD_MS`).
 - Resistive touch: anything pressing the panel (a bezel) reads as a constant
   touch; the boot "hold to reset Wi-Fi" needs a valid touch held ~2 s.
 
 ## Build, flash, test
 
 - `pio run -e e32r40t|e32r35t [-t upload]` (pio is in
-  `~/.platformio/penv/Scripts/pio.exe`; boards usually on COM3).
+  `~/.platformio/penv/Scripts/pio.exe`; boards usually on COM3, on the owner's
+  current PC COM5: pass `--upload-port`, and check the board with `d` first).
 - Read serial WITHOUT resetting the board: pyserial with `dtr=False; rts=False`
   before `open()`. Serial commands (115200): `d` diag, `h` history dump,
   `t` raw touch, `x` distance sensor, `c` touch calibration, `u` check for an
@@ -118,14 +120,16 @@ Two LCDWiki all-in-one boards, ESP32-32E (WROOM-32E), CH340 USB serial:
   stay silent.
 - WiFiManager `setMenu()` needs a named vector (non-const reference).
 
-## Where things stand (2026-10-27)
+## Where things stand (2026-11-01)
 
 - Firmware 7 is the current beta (no stable release yet). The owner is the only
-  tester; their 3.5" board is on the beta channel.
-- Next: the owner's 4" home unit still runs the old Xiaomi firmware. Plan: over
-  USB, erase flash, flash `[env:e32r40t]`, then on the device sign in on the
-  setup page, pair the OKOK scale (Settings → Scale), send `b` over USB, and test
-  settings sync between the two devices.
+  tester, working on the 4" home unit for now. It was erased and flashed over
+  USB, is signed in and on the beta channel, and runs the "Unreleased" changes.
+- The 3.5" is on an earlier build of those changes and on hold: leave it alone
+  until the owner asks. It then needs the current build and a Sync.
+- Next: pair the OKOK scale on the 4" (Settings → Scale); see the amber clock with
+  Wi-Fi off; test a weigh-in on an estimated clock; test settings sync between
+  the two devices when the 3.5" is back; then release as firmware 8.
 - Ideas raised but not built: each device reporting its firmware version to the
   account; automatic version bumping in `release.py`; a data export/backup
   when there are more users.

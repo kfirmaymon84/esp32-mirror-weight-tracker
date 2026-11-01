@@ -12,6 +12,28 @@ How to use it:
 
 ## Unreleased
 
+- The clock now survives a power cut: the time is saved hourly and restored at
+  startup, so quiet hours keep working without Wi-Fi. It is behind by the length
+  of the outage until the real time arrives from the internet, and shows in amber
+  until then; weigh-ins made in that period get their real time at that point.
+- Fixed: a weigh-in taken without a clock looked lost after a restart. It stayed
+  in the log but moved to the oldest place and was never uploaded. It now stays
+  the latest reading, and gets a date and uploads once the clock is back. If a
+  restart came first its real time can't be known, so such readings are spread
+  evenly between the last dated reading and the moment the clock returned.
+- Fixed: a second weigh-in without a clock replaced the first one.
+- Saving a changed log can no longer lose it if the power is cut mid-write.
+- The Wi-Fi symbol on Home now shows signal strength (1 to 3 bars, from the last
+  connection), and turns amber when the last connection failed.
+- Fixed: readings and settings could stay "to sync" for days when a wall or
+  shelf was within the distance sensor's range. Someone standing nearby now
+  delays background sync by 5 minutes at most.
+- Fixed: a device that started without a network never set its clock unless it
+  had something to upload, so quiet hours didn't apply and the display woke at
+  night. It now keeps retrying the clock on its own.
+- Fixed: a restart during quiet hours lit the display at full brightness until
+  startup finished. It now stays dim from the start when the clock is known.
+
 ## Firmware 7 (build 7) — 2026-10-26
 
 - Fixed: changing Wi-Fi on a signed-in device showed "Enter your password too"
