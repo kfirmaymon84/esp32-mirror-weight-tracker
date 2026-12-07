@@ -46,6 +46,17 @@ static QueueHandle_t weightQ, statusQ;
 static TFT_eSPI tft = TFT_eSPI();
 static VL53L0X tof;
 static bool tofOk = false;
+// Distance-sensor trouble, shown as an amber warning next to Home's Wi-Fi
+// symbol: not found at startup, not answering, or blocked — closer than
+// TOF_COVERED_MM for TOF_BLOCKED_MS (a finger, a cover, or a case edge in the
+// sensor's view; a hand passing by doesn't count).
+static bool tofCovered = false;
+static uint32_t tofCoveredSince = 0;   // millis() it became covered
+static int tofTimeouts = 0;            // consecutive read timeouts
+static bool tofFault() {
+  return !tofOk || tofTimeouts >= 10 ||
+         (tofCovered && millis() - tofCoveredSince >= TOF_BLOCKED_MS);
+}
 
 // ── Halo palette (RGB565) ───────────────────────────────────────────────────
 // Behind glossy mirror film the reflection adds a floor of light over the whole
@@ -594,7 +605,7 @@ static void vecDraw(const Vec &v, int x, int y, int w, int h, uint16_t bg) {
 
 enum Icon { IC_HOME, IC_TRENDS, IC_SETTINGS, IC_WIFI, IC_DOWN, IC_UP, IC_FLAT, IC_CHECK,
             IC_PERSON, IC_BT, IC_CLOUD, IC_RULER, IC_SPEAKER, IC_TOUCH, IC_SCALE,
-            IC_DOWNLOAD, IC_MOON, IC_MINUS, IC_PLUS, IC_DROP };
+            IC_DOWNLOAD, IC_MOON, IC_MINUS, IC_PLUS, IC_DROP, IC_ALERT };
 
 // Draw a 24-unit line icon at (x, y), `size` px square.
 static void icon(int id, int x, int y, int size, uint16_t fg, uint16_t bg) {
@@ -675,6 +686,10 @@ static void icon(int id, int x, int y, int size, uint16_t fg, uint16_t bg) {
       v.arc(12, 14.5f, 6.5f, 58.6f, 242.8f, 2);
       v.seg(12, 2.5f, 17.55f, 11.11f, 2); v.seg(12, 2.5f, 6.45f, 11.11f, 2);
       break;
+    case IC_ALERT: {                 // warning triangle with "!"
+      static const float p[] = {12, 3, 22, 20.5f, 2, 20.5f, 12, 3};
+      v.poly(p, 4, 2); v.seg(12, 9, 12, 14, 2.4f); v.disc(12, 17.4f, 1.4f);
+    } break;
   }
   vecDraw(v, x, y, size, size, bg);
 }
@@ -892,7 +907,15 @@ static void drawHomeClock() {
   homeClockX = HOME_COL_R - slot;
   text(hm, HOME_COL_R, 25, MR_DATUM, clockColor(C_TEXT), C_INK, slot);
 }
+// Left of the Wi-Fi symbol: an amber warning while the distance sensor has a
+// problem (see tofFault), else blank.
+static void drawHomeSensor() {
+  int x = homeClockX - 10 - 16 - 10 - 16;
+  if (tofFault()) icon(IC_ALERT, x, 17, 16, C_AMBER, C_INK);
+  else tft.fillRect(x, 17, 16, 16, C_INK);
+}
 static void drawHomeWifi() {
+  drawHomeSensor();
   if (!wifiSavedSsid()[0]) return;     // never set up: no icon
   // Wi-Fi is off between syncs, so this is the signal of the last connection.
   int rssi = wifiLastRssi();
@@ -3238,7 +3261,16 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   tof.setTimeout(500);
   tofOk = tof.init();
-  if (tofOk) tof.startContinuous();
+  if (tofOk) {
+    // Long-range mode (ST / Pololu): the default only reaches ~1.2 m on a white
+    // wall, and a person at 90 cm returned too weak an echo (~0.4 MCPS) to get
+    // a distance. Accept weaker echoes, longer pulses, a longer measurement.
+    tof.setSignalRateLimit(0.1f);
+    tof.setVcselPulsePeriod(VL53L0X::VcselPeriodPreRange, 18);
+    tof.setVcselPulsePeriod(VL53L0X::VcselPeriodFinalRange, 14);
+    tof.setMeasurementTimingBudget(66000);
+    tof.startContinuous();
+  }
   Serial.printf("[tof] %s\n", tofOk ? "OK" : "not found");
 
   weightQ = xQueueCreate(16, sizeof(WEvt));
@@ -3341,9 +3373,14 @@ void loop() {
     else if (c == 'x') {                  // distance sensor readout for 8 s
       for (int i = 0; i < 40 && tofOk; i++) {
         int mm = tof.readRangeContinuousMillimeters();
-        Serial.printf("[tof] %d mm%s present=%d display=%s quiet=%d\n", mm,
-                      tof.timeoutOccurred() ? " TIMEOUT" : "", present,
-                      displayOn ? "on" : "off", quietHours());
+        // RESULT_RANGE_STATUS (0x14): bits 6:3 = range status (11 = valid);
+        // +6 = signal rate, +8 = ambient rate (MCPS, 9.7 fixed point).
+        uint8_t st = (tof.readReg(0x14) >> 3) & 0x0F;
+        float sig = tof.readReg16Bit(0x14 + 6) / 128.0f;
+        float amb = tof.readReg16Bit(0x14 + 8) / 128.0f;
+        Serial.printf("[tof] %d mm%s st=%u sig=%.2f amb=%.2f present=%d covered=%d display=%s quiet=%d\n",
+                      mm, tof.timeoutOccurred() ? " TIMEOUT" : "", st, sig, amb, present,
+                      tofCovered, displayOn ? "on" : "off", quietHours());
         mainTick = millis();
         delay(200);
       }
@@ -3434,9 +3471,23 @@ void loop() {
     lastTof = millis();
     if (tofOk) {
       int mm = tof.readRangeContinuousMillimeters();
-      if (!tof.timeoutOccurred() && mm > 0) {
+      bool faultWas = tofFault();
+      if (tof.timeoutOccurred()) {
+        if (tofTimeouts < 10 && ++tofTimeouts == 10) Serial.println("[tof] not answering");
+      } else if (mm > 0) {
+        if (tofTimeouts >= 10) Serial.println("[tof] answering again");
+        tofTimeouts = 0;
         bool was = present;
-        if (!present && mm < PRESENCE_MM) present = true;
+        // Nobody there: below TOF_COVERED_MM; clear again only past TOF_CLEAR_MM, so
+        // an object near the limit doesn't flip it back and forth.
+        bool cov = tofCovered ? mm < TOF_CLEAR_MM : mm < TOF_COVERED_MM;
+        if (cov != tofCovered) {
+          tofCovered = cov;
+          tofCoveredSince = millis();
+          Serial.printf("[tof] %s (%d mm)\n", cov ? "too close: nobody" : "in range", mm);
+        }
+        if (cov) present = false;
+        else if (!present && mm < PRESENCE_MM) present = true;
         else if (present && mm > PRESENCE_CLEAR_MM) present = false;
         if (present != was) {
           if (present) presentSinceMs = millis();
@@ -3444,6 +3495,8 @@ void loop() {
         }
         if (present && !quietHours()) displayWake();  // keep awake while present
       }
+      if (tofFault() != faultWas && displayOn && mode == MODE_RAIL && screen == SCR_HOME)
+        drawHomeSensor();
     }
   }
 

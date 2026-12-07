@@ -12,6 +12,14 @@ How to use it:
 
 ## Unreleased
 
+- Fixed: the display could stay on for good when the distance sensor read a
+  few centimetres: something on the sensor, or glass in front of it with
+  nothing within range. Anything closer than 10 cm now counts as nobody there.
+- Home shows an amber warning sign next to the Wi-Fi symbol when the distance
+  sensor has a problem: blocked for 10 seconds (a finger, a cover, or the edge
+  of the case in its view), not found, or not answering.
+- The distance sensor now sees people farther away (long-range mode): before,
+  someone at about 90 cm was often missed.
 - The 3.5" board (E32R35T) is no longer supported: firmware 8 and later are for
   the 4" board only. A 3.5" unit keeps working on firmware 7.
 - Body fat: the mirror now reads the Lefu CF632BLE body-composition scale (the

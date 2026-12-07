@@ -50,6 +50,10 @@ serial (`[env:e32r40t]`). The 3.5" E32R35T was dropped 2026-12-07.
 - Distance sensor wakes the display within 90 cm (clears at 110 cm); a board on
   a desk usually sees "someone present" and so never looks idle (presence holds
   off background sync for 5 minutes at most, `PRESENCE_SYNC_HOLD_MS`).
+- The distance sensor's cone (~25°) must clear the case: a bezel edge in view
+  gives a constant ~3 cm "valid" echo that swamps a person beyond ~60 cm
+  (found 2026-12-07). Readings under `TOF_COVERED_MM` count as nobody there.
+  Long-range mode (signal limit 0.1, 66 ms budget) is on for people at 90 cm+.
 - Resistive touch: anything pressing the panel (a bezel) reads as a constant
   touch; the boot "hold to reset Wi-Fi" needs a valid touch held ~2 s.
 

@@ -16,6 +16,13 @@
 // ── Presence detection (VL53L0X) ────────────────────────────────────────────
 #define PRESENCE_MM      900   // closer than this = someone is here
 #define PRESENCE_CLEAR_MM 1100 // must exceed this to count as "gone" (hysteresis)
+// Closer than this is not a person: something on the sensor, or (with glass or
+// film in front of it and nothing within range) the echo of that layer. It
+// counts as nobody there, so the display can sleep; clear again only beyond
+// TOF_CLEAR_MM.
+#define TOF_COVERED_MM   100
+#define TOF_CLEAR_MM     150
+#define TOF_BLOCKED_MS   10000 // that close this long: Home shows a sensor warning
 // Presence holds off background sync this long at most: a wall or shelf inside
 // PRESENCE_MM reads as someone who never leaves, which must not stop sync forever.
 #define PRESENCE_SYNC_HOLD_MS 300000
