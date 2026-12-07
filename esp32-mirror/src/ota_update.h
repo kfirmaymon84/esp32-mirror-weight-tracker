@@ -2,7 +2,7 @@
 #include <functional>
 #include <stdint.h>
 
-// Automatic online updates (product builds, -D OTA_BOARD="e32r35t" etc.).
+// Automatic online updates (product builds, -D OTA_BOARD="e32r40t").
 //
 // The device fetches <OTA_BASE_URL>/<OTA_BOARD>.json — by default the latest
 // GitHub release of this project — and installs the firmware it points to when:

@@ -2,7 +2,6 @@
 // (the exact code the firmware will use), pick one, and it becomes the boot sound.
 //
 // Build/flash:  pio run -e melody -t upload        (4" E32R40T)
-//               pio run -e melody35 -t upload      (3.5" E32R35T)
 // Serial: '1'..'6' plays a melody, 'a' plays them all.
 
 #include <Arduino.h>
@@ -12,13 +11,8 @@
 
 TFT_eSPI tft = TFT_eSPI();
 
-#if defined(BRINGUP_35)
-static uint16_t calData[5] = { 289, 3576, 299, 3482, 3 };
-static const int AMP_EN = -1;           // amp always on
-#else
 static uint16_t calData[5] = { 278, 3660, 204, 3646, 7 };
 static const int AMP_EN = 4;            // amp enable, active LOW
-#endif
 
 static const int BX[2] = {20, 250}, BY0 = 58, BW = 210, BH = 58, BGAP = 10;
 static const int VX = 140, VY = 266, VW = 200, VH = 44;

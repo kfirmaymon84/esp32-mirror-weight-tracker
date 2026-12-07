@@ -40,7 +40,7 @@ KEY = os.path.join(ROOT, "ota", "ota_signing_key.pem")
 OUT = os.path.join(ROOT, "ota", "release")
 PUBKEY_H = os.path.join(ROOT, "src", "ota_pubkey.h")
 REPO = "kfirmaymon84/esp32-mirror-weight-tracker"
-BOARDS = {"e32r35t": "e32r35t", "e32r40t": "e32r40t"}   # OTA board id -> pio env
+BOARDS = {"e32r40t": "e32r40t"}   # OTA board id -> pio env
 
 
 def pio():

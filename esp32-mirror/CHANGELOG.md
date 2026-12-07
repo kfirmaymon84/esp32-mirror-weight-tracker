@@ -1,7 +1,7 @@
 # Firmware changelog
 
 One section per firmware version (`FW_VERSION` / `FW_BUILD` in `src/config.h`),
-newest first. Both boards (3.5" e32r35t, 4" e32r40t) always share a version.
+newest first. One board: the 4" e32r40t (the 3.5" e32r35t was dropped after firmware 7).
 
 How to use it:
 - While working, add each user-visible change under **Unreleased**.
@@ -12,6 +12,8 @@ How to use it:
 
 ## Unreleased
 
+- The 3.5" board (E32R35T) is no longer supported: firmware 8 and later are for
+  the 4" board only. A 3.5" unit keeps working on firmware 7.
 - Body fat: the mirror now reads the Lefu CF632BLE body-composition scale (the
   "Unique Health" app's scale) as well as the OKOK one. Pair it in Settings →
   Scale and weigh in barefoot. Body fat is estimated from the scale's impedance
