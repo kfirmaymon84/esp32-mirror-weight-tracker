@@ -1,7 +1,8 @@
 # Smart Mirror Weight Tracker — notes for Claude
 
 An ESP32 + touch display that sits by a bathroom mirror: it reads body weight from
-an OKOK / Chipsea BLE scale, shows the latest weight, goal ring, BMI and trends,
+an OKOK / Chipsea BLE scale or a Lefu CF632BLE body-composition scale, shows the
+latest weight, goal ring, BMI, body fat and trends,
 and syncs each user's weigh-ins and settings to their own cloud account. The
 owner is moving toward one public firmware for every user (testers first).
 
@@ -13,7 +14,11 @@ addresses, Wi-Fi names, tokens, keys, sheet links or scale MAC addresses.
 - `esp32-mirror/` — the firmware (PlatformIO, Arduino-ESP32 2.x / IDF 4.4).
   - `src/main.cpp` — UI and app logic ("Halo" UI, 480×320 landscape).
   - `src/board.h` — per-board pins; `src/config.h` — `FW_VERSION`/`FW_BUILD` + tuning.
-  - `src/okok_scale.*` (+ `scale.h` alias) — passive BLE scan of the OKOK scale.
+  - `src/okok_scale.*` (+ `scale.h` alias) — the scales: passive BLE scan of the
+    OKOK scale's adverts, and a GATT connection to the Lefu CF632BLE (weight +
+    impedance; protocol in the header). One paired scale at a time.
+  - `src/body.*` — body fat / lean mass / water from impedance (Tanita equation,
+    needs height + sex) and the body-fat trend.
   - `src/cloud.*` — Firebase Auth + Firestore over HTTPS; `src/cloud_config.h`
     holds the project's public IDs; `src/google_roots.h` the verified TLS roots.
   - `src/timekeeper.*` — Wi-Fi (WiFiManager captive portal), NTP, time zones
@@ -30,8 +35,9 @@ addresses, Wi-Fi names, tokens, keys, sheet links or scale MAC addresses.
 - `enclosure/` — parametric CadQuery case for the 4" board (`build_case.py`
   runs an interference check against the vendor board STEP, which is NOT in
   the repo; `clean_board_step.py` flattens it for Onshape).
-- `pc-tools/`, `captures/` (gitignored) — old reverse-engineering tools for the
-  Xiaomi S200 scale. Xiaomi support has been REMOVED from the firmware (fw 6).
+- `pc-tools/` — `cf632_bodycomp.py` (live CF632 reading on the PC, compares
+  with the app) and old Xiaomi S200 tools (Xiaomi support REMOVED in fw 6).
+  `captures/` (gitignored) holds logs and the owner's app comparisons.
 
 ## Hardware
 
@@ -65,9 +71,10 @@ Two LCDWiki all-in-one boards, ESP32-32E (WROOM-32E), CH340 USB serial:
 
 - Accounts: email/password. The user signs in (or creates the account) on the
   phone setup page; the device keeps only a refresh token, never the password.
-- Data: `users/{uid}/readings/{epoch}` = `{ts, at (timestamp), kg, src}` (doc id
-  = ts so retries overwrite), `users/{uid}/settings/profile` = units, sound,
-  goal, height, `updatedTs`/`updatedAt` (newer side wins; the account wins right
+- Data: `users/{uid}/readings/{epoch}` = `{ts, at (timestamp), kg, src, ohm?}`
+  (doc id = ts so retries overwrite; `ohm` = CF632 impedance at 50 kHz),
+  `users/{uid}/settings/profile` = units, sound, goal, height, sex,
+  `updatedTs`/`updatedAt` (newer side wins; the account wins right
   after sign-in). Device-only: touch calibration, paired scale, time zone.
 - Rules in `cloud/firestore.rules`: owner-only, validated fields. Don't add a
   catch-all `{rest=**}` match: it would bypass the readings validation.
@@ -127,9 +134,16 @@ Two LCDWiki all-in-one boards, ESP32-32E (WROOM-32E), CH340 USB serial:
   USB, is signed in and on the beta channel, and runs the "Unreleased" changes.
 - The 3.5" is on an earlier build of those changes and on hold: leave it alone
   until the owner asks. It then needs the current build and a Sync.
-- Next: pair the OKOK scale on the 4" (Settings → Scale); see the amber clock with
-  Wi-Fi off; test a weigh-in on an estimated clock; test settings sync between
-  the two devices when the 3.5" is back; then release as firmware 8.
+- CF632 body-fat support ("Unreleased"): Body screen, body result screen, Fat
+  pill, Settings → Body (height + sex). 2026-12-07: flashed on the 4" (COM7 on
+  the owner's PC that day), paired to the CF632, two barefoot weigh-ins saved
+  and uploaded with `ohm`; height + sex synced. The new Firestore rules are
+  published. The CF632 advertises while asleep (~1/s, display dark) and fast
+  (~0.1 s) for ~40 s when woken: the mirror connects only on fast adverts.
+- Next: check the Home Fat pill, Body screen and body result layouts on the
+  device; compare with the app over a few days. Then: see the amber clock with Wi-Fi
+  off; test a weigh-in on an estimated clock; test settings sync between the
+  two devices when the 3.5" is back; then release as firmware 8.
 - Ideas raised but not built: each device reporting its firmware version to the
   account; automatic version bumping in `release.py`; a data export/backup
   when there are more users.

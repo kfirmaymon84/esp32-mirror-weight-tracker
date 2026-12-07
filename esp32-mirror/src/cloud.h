@@ -37,7 +37,9 @@ bool cloudSendPasswordReset(const char *email);
 // local log + queue, so the next person doesn't see this user's weights.
 void cloudSignOut();
 
-void cloudQueue(uint32_t ts, float kg);   // add a reading to the pending queue
+// Add a reading to the pending queue; ohm = foot-to-foot impedance at 50 kHz
+// from a body-composition scale (0 = none).
+void cloudQueue(uint32_t ts, float kg, float ohm = 0);
 bool cloudHasPending();                    // anything to upload (and signed in)?
 int  cloudPendingCount();
 int  cloudFlush();                         // WiFi up, upload the queue, WiFi off; #sent
@@ -52,6 +54,7 @@ struct UserSettings {
   int sound = 2;            // 0..3
   float goalKg = 0;         // 0 = no goal
   float heightCm = 0;       // 0 = not set
+  char sex = 0;             // 'm' / 'f' / 0 = not set (body fat needs it)
   uint32_t updated = 0;     // epoch of the change (newer side wins)
 };
 // Both connect WiFi if needed and leave it on (call wifiOff()).

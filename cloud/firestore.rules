@@ -16,17 +16,21 @@ service cloud.firestore {
       // One document per weigh-in; the document id is the epoch time (ts), so
       // re-sending the same reading overwrites it instead of duplicating it.
       // "at" is the same moment as a Firestore timestamp (readable in the
-      // console, sortable/filterable by apps).
+      // console, sortable/filterable by apps). "ohm" (optional) is the
+      // foot-to-foot impedance from a body-composition scale, for body fat.
       match /readings/{ts} {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)
-          && request.resource.data.keys().hasOnly(['ts', 'at', 'kg', 'src'])
+          && request.resource.data.keys().hasOnly(['ts', 'at', 'kg', 'src', 'ohm'])
           && request.resource.data.ts is int
           && string(request.resource.data.ts) == ts
           && request.resource.data.at is timestamp
           && request.resource.data.at == timestamp.value(request.resource.data.ts * 1000)
           && request.resource.data.kg is number
-          && request.resource.data.kg > 1 && request.resource.data.kg < 400;
+          && request.resource.data.kg > 1 && request.resource.data.kg < 400
+          && (!('ohm' in request.resource.data)
+              || (request.resource.data.ohm is number
+                  && request.resource.data.ohm > 50 && request.resource.data.ohm < 2000));
       }
 
       // The user's settings, shared by their devices: one "profile" document.
@@ -36,7 +40,7 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid) && doc == 'profile'
           && request.resource.data.keys().hasOnly(
-               ['unit', 'sound', 'goalKg', 'heightCm', 'updatedTs', 'updatedAt'])
+               ['unit', 'sound', 'goalKg', 'heightCm', 'sex', 'updatedTs', 'updatedAt'])
           && request.resource.data.unit in ['kg', 'lb']
           && request.resource.data.sound is int
           && request.resource.data.sound >= 0 && request.resource.data.sound <= 3
@@ -44,6 +48,7 @@ service cloud.firestore {
           && request.resource.data.goalKg >= 0 && request.resource.data.goalKg < 400
           && request.resource.data.heightCm is number
           && request.resource.data.heightCm >= 0 && request.resource.data.heightCm <= 250
+          && (!('sex' in request.resource.data) || request.resource.data.sex in ['m', 'f', ''])
           && request.resource.data.updatedTs is int
           && request.resource.data.updatedAt == timestamp.value(request.resource.data.updatedTs * 1000);
       }

@@ -7,13 +7,14 @@
 struct Reading {
   uint32_t ts;   // epoch seconds (0 if clock wasn't set)
   float kg;
+  float ohm;     // foot-to-foot impedance at 50 kHz (body-composition scale), 0 = none
 };
 
 enum Trend { TREND_NONE, TREND_UP, TREND_DOWN, TREND_STEADY };
 
 void historyBegin();                 // mount FS + load recent readings
 void historyReload();                // re-read the log file into RAM (after a cloud pull)
-void historyAdd(uint32_t ts, float kg);
+void historyAdd(uint32_t ts, float kg, float ohm = 0);
 
 int historyCount();
 void historyClear();                 // forget every reading (file + RAM), e.g. sign-out

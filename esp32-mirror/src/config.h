@@ -58,3 +58,4 @@
 #define TREND_WINDOW     7     // moving-average window for trend
 #define TREND_UP_KG      0.5f  // above avg by this → "trending up"
 #define TREND_ALPHA      0.1f  // EWMA trend: daily pull toward the reading (Trends/Home)
+#define BODY_TREND_ALPHA 0.15f // body-fat trend: same, a little quicker (fewer readings)

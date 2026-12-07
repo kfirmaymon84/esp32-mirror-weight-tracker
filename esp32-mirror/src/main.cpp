@@ -27,6 +27,7 @@
 #include <math.h>
 #include <qrcode.h>
 
+#include "body.h"
 #include "buzzer.h"
 #include "cloud.h"
 #include "config.h"
@@ -38,7 +39,7 @@
 
 
 // ── Scale task → UI ─────────────────────────────────────────────────────────
-struct WEvt { float kg; bool stable; };
+struct WEvt { float kg; bool stable; float ohm; };
 struct SEvt { char s[24]; };
 static QueueHandle_t weightQ, statusQ;
 
@@ -100,13 +101,13 @@ static const float A_HALO1 = 0.12f, A_HALO2 = 0.30f, A_RAWDOT = 0.75f;
 // ── Geometry ────────────────────────────────────────────────────────────────
 static const int RAIL_W = 64;                 // icon rail incl. its 1 px border
 static const int MAIN_X = RAIL_W + 22;        // content left edge (rail screens)
-static const int RAIL_BTN_X = 4, RAIL_BTN_W = 56, RAIL_BTN_H = 60;
-static const int RAIL_BTN_Y0 = 62, RAIL_BTN_PITCH = 68;
+static const int RAIL_BTN_X = 4, RAIL_BTN_W = 56, RAIL_BTN_H = 56;
+static const int RAIL_BTN_Y0 = 54, RAIL_BTN_PITCH = 64;
 
 // ── UI state ────────────────────────────────────────────────────────────────
-enum Screen { SCR_HOME = 0, SCR_TRENDS = 1, SCR_SETTINGS = 2 };
+enum Screen { SCR_HOME = 0, SCR_TRENDS = 1, SCR_BODY = 2, SCR_SETTINGS = 3, SCR_COUNT = 4 };
 enum Mode { MODE_RAIL, MODE_MEASURE, MODE_RESULT, MODE_CONFIRM, MODE_NIGHT, MODE_PAIR,
-            MODE_ACCOUNT, MODE_FIRMWARE };
+            MODE_ACCOUNT, MODE_FIRMWARE, MODE_PROFILE };
 static int screen = SCR_HOME;           // rail screen; Home is the resting screen
 static int mode = MODE_RAIL;            // what fills the display
 static int lastPullN = -2;              // -2 never, -1 failed, >=0 readings pulled
@@ -120,8 +121,9 @@ static int   setSound  = SOUND_MID;     // speaker volume: Off / Low / Mid / Hig
 static float setGoalKg = 0;             // goal weight in kg (0 = none)
 static const float HEIGHT_DEFAULT_CM = 0;  // unset until entered (or synced from the account)
 static float setHeightCm = 0;           // body height for BMI (0 = not set)
+static char  setSex = 0;                // 'm' / 'f' for body fat (0 = not set)
 static String savedScaleMac;            // scale MAC as stored in NVS
-// Units / sound / goal / height also live in the account (users/<uid>/settings/
+// Units / sound / goal / height / sex also live in the account (users/<uid>/settings/
 // profile): changed here = dirty until uploaded; the newer side wins on sync.
 static uint32_t setUpdated = 0;         // epoch of the last change on this device
 static bool setDirty = false;           // changed since the last upload
@@ -178,6 +180,7 @@ static void settingsLoad() {
   // getFloat() logs an error for a key a new device hasn't saved yet: check first.
   setGoalKg = prefs.isKey("goal") ? prefs.getFloat("goal", 0) : 0;
   setHeightCm = prefs.isKey("height") ? prefs.getFloat("height", 0) : HEIGHT_DEFAULT_CM;
+  setSex = prefs.isKey("sex") ? (char)prefs.getUChar("sex", 0) : 0;
   savedScaleMac = prefs.getString("scalemac", "");
   setUpdated = prefs.getUInt("setts", 0);
   setDirty = prefs.getBool("setdirty", false);
@@ -190,6 +193,7 @@ static void settingsStore() {           // persist as they are (no "changed" mar
   prefs.putInt("sound", setSound);
   prefs.putFloat("goal", setGoalKg);
   prefs.putFloat("height", setHeightCm);
+  prefs.putUChar("sex", (uint8_t)setSex);
   prefs.putUInt("setts", setUpdated);
   prefs.putBool("setdirty", setDirty);
   prefs.end();
@@ -220,6 +224,25 @@ static void calSave() {
   prefs.end();
 }
 
+// Body fat (body.*) follows the history, height and sex: recomputed when any of
+// them changes (a cheap fingerprint is checked every loop). The scale gets the
+// profile too (a CF632 is sent it on connecting, as its app does).
+static uint32_t bodySig = 1;
+static void bodySync() {
+  int n = historyCount();
+  uint32_t sig = (uint32_t)n * 2654435761u;
+  if (n) {
+    Reading a = historyAt(0), z = historyLast();
+    sig ^= a.ts * 7u ^ z.ts * 31u ^ (uint32_t)(z.kg * 100) * 131u ^ (uint32_t)(z.ohm * 10) * 977u;
+  }
+  sig ^= (uint32_t)(setHeightCm * 10) * 40503u ^ (uint32_t)(uint8_t)setSex * 65599u;
+  if (sig == bodySig) return;
+  bodySig = sig;
+  bodyRefresh(setHeightCm, setSex);
+  Scale::setProfile(setSex != 'f', setHeightCm > 0 ? (int)roundf(setHeightCm) : 170, 35);
+}
+static bool bodyProfileSet() { return setHeightCm > 0 && (setSex == 'm' || setSex == 'f'); }
+
 // Display-unit helpers (data is always stored in kg).
 static float toDisp(float kg) { return setUnitLb ? kg * 2.20462f : kg; }
 static float fromDisp(float v) { return setUnitLb ? v / 2.20462f : v; }
@@ -246,6 +269,7 @@ static bool scaleTileDirty = false;// Settings "Scale" tile (scale MAC learned)
 
 // Rejected-reading confirmation ("is this you?")
 static float pendingKg = 0;
+static float pendingOhm = 0;
 static uint32_t pendingUntil = 0;
 static bool pendingActive() { return pendingUntil != 0 && millis() <= pendingUntil; }
 
@@ -570,7 +594,7 @@ static void vecDraw(const Vec &v, int x, int y, int w, int h, uint16_t bg) {
 
 enum Icon { IC_HOME, IC_TRENDS, IC_SETTINGS, IC_WIFI, IC_DOWN, IC_UP, IC_FLAT, IC_CHECK,
             IC_PERSON, IC_BT, IC_CLOUD, IC_RULER, IC_SPEAKER, IC_TOUCH, IC_SCALE,
-            IC_DOWNLOAD, IC_MOON, IC_MINUS, IC_PLUS };
+            IC_DOWNLOAD, IC_MOON, IC_MINUS, IC_PLUS, IC_DROP };
 
 // Draw a 24-unit line icon at (x, y), `size` px square.
 static void icon(int id, int x, int y, int size, uint16_t fg, uint16_t bg) {
@@ -646,6 +670,10 @@ static void icon(int id, int x, int y, int size, uint16_t fg, uint16_t bg) {
       break;
     case IC_PLUS:
       v.seg(5, 12, 19, 12, 2.6f); v.seg(12, 5, 12, 19, 2.6f);
+      break;
+    case IC_DROP:                    // a drop: round bottom, two sides to the tip
+      v.arc(12, 14.5f, 6.5f, 58.6f, 242.8f, 2);
+      v.seg(12, 2.5f, 17.55f, 11.11f, 2); v.seg(12, 2.5f, 6.45f, 11.11f, 2);
       break;
   }
   vecDraw(v, x, y, size, size, bg);
@@ -814,23 +842,23 @@ static void fmtAbs(float kg, char *out, size_t n) { snprintf(out, n, "%.1f", fab
 // Rail
 // ════════════════════════════════════════════════════════════════════════════
 static void drawRailButton(int i) {
-  static const int ICONS[3] = {IC_HOME, IC_TRENDS, IC_SETTINGS};
-  static const char *NAMES[3] = {"Home", "Trends", "Settings"};
+  static const int ICONS[SCR_COUNT] = {IC_HOME, IC_TRENDS, IC_DROP, IC_SETTINGS};
+  static const char *NAMES[SCR_COUNT] = {"Home", "Trends", "Body", "Settings"};
   bool sel = (mode == MODE_RAIL && screen == i);
   int x = RAIL_BTN_X, y = RAIL_BTN_Y0 + i * RAIL_BTN_PITCH;
   uint16_t bg = sel ? C_MINTDIM : C_INK, fg = sel ? C_MINT : C_TEXT3;
   if (sel) tft.fillSmoothRoundRect(x, y, RAIL_BTN_W, RAIL_BTN_H, 14, bg, C_INK);
   else tft.fillRect(x, y, RAIL_BTN_W, RAIL_BTN_H, C_INK);
-  icon(ICONS[i], x + (RAIL_BTN_W - 22) / 2, y + 10, 22, fg, bg);
+  icon(ICONS[i], x + (RAIL_BTN_W - 22) / 2, y + 8, 22, fg, bg);
   useFont(F_I10);
-  text(NAMES[i], x + RAIL_BTN_W / 2, y + 37, TC_DATUM, fg, bg);
+  text(NAMES[i], x + RAIL_BTN_W / 2, y + 35, TC_DATUM, fg, bg);
 }
 
 static void drawRail() {
   tft.fillRect(0, 0, RAIL_W - 1, SCR_H, C_INK);
   tft.drawFastVLine(RAIL_W - 1, 0, SCR_H, C_EDGE);
   drawLogo(21, 16);
-  for (int i = 0; i < 3; i++) drawRailButton(i);
+  for (int i = 0; i < SCR_COUNT; i++) drawRailButton(i);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -943,6 +971,50 @@ static void drawHomeCenter() {
   text(t, x + 27, 208 + 13, ML_DATUM, fg, bg);
 }
 
+// BODY FAT · 30-day change, and the body-fat trend's sparkline.
+static void drawHomeBodyFat(int x, int w, uint32_t now) {
+  int nb = bodyCount();
+  useFont(F_I11B);
+  label("BODY FAT", x, 225, 0, C_TEXT2, C_INK);
+  char s[24];
+  float ago = bodyTrendDaysAgo(30, now);
+  if (isnan(ago) && nb >= 2) ago = bodyTrendAt(0);
+  if (!isnan(ago) && nb >= 2) {
+    float d = bodyTrendLast() - ago;
+    snprintf(s, sizeof(s), "%s%.1f%%", fabsf(d) < 0.05f ? "" : d < 0 ? "\xE2\x88\x92" : "+", fabsf(d));
+    text(s, HOME_COL_R, 225, TR_DATUM, d < -0.05f ? C_MINT : C_TEXT2, C_INK);
+  }
+  const int sy0 = 246, sy1 = 282;
+  int j0 = nb;
+  if (timeIsSet()) {
+    while (j0 > 0 && historyAt(bodyIndex(j0 - 1)).ts + 30UL * 86400 >= now) j0--;
+  } else {
+    j0 = nb > 30 ? nb - 30 : 0;
+  }
+  if (j0 > 0) j0--;                          // the trend value entering the window
+  if (nb - j0 < 2) {
+    snprintf(s, sizeof(s), "%.1f", bodyTrendLast());
+    useFont(F_O26);
+    int vw = text(s, x, sy0 + 26, L_BASELINE, C_TEXT, C_INK);
+    useFont(F_I13);
+    text("%", x + vw + 3, sy0 + 26, L_BASELINE, C_TEXT2, C_INK);
+    return;
+  }
+  float mn = 1e9f, mx = -1e9f;
+  for (int j = j0; j < nb; j++) { mn = fminf(mn, bodyTrendAt(j)); mx = fmaxf(mx, bodyTrendAt(j)); }
+  if (mx - mn < 0.5f) { float m = (mx + mn) / 2; mn = m - 0.25f; mx = m + 0.25f; }
+  uint32_t t0 = timeIsSet() ? now - 30UL * 86400 : 0;
+  float px = 0, py = 0;
+  for (int j = j0; j < nb; j++) {
+    float fx = timeIsSet() ? x + (float)((long)historyAt(bodyIndex(j)).ts - (long)t0) * w / (30.0f * 86400)
+                           : x + (float)(j - j0) * w / (nb - 1 - j0);
+    if (fx < x) fx = x;
+    float fy = sy0 + (mx - bodyTrendAt(j)) * (sy1 - sy0) / (mx - mn);
+    if (j > j0) tft.drawWideLine(px, py, fx, fy, 2, C_MINT, C_INK);
+    px = fx; py = fy;
+  }
+}
+
 static void drawHomeColumn() {
   const int x = HOME_COL_X, w = HOME_COL_R - HOME_COL_X;
   uint32_t now = nowEpoch();
@@ -1001,6 +1073,10 @@ static void drawHomeColumn() {
   }
   tft.drawFastHLine(x, 212, w, C_LINE);
 
+  // With a body-composition scale: body fat instead of the weight sparkline
+  // (the weight trend is on Trends).
+  if (bodyCount() > 0) { drawHomeBodyFat(x, w, now); return; }
+
   // 30 DAYS sparkline (trend weight)
   useFont(F_I11B);
   label("30 DAYS", x, 225, 0, C_TEXT2, C_INK);
@@ -1045,11 +1121,13 @@ static void drawHomeColumn() {
 
 // BMI pill under the goal ring: "BMI 24.1". Mint in the healthy band (18.5-25),
 // amber outside it (the Halo palette has no red). No height: a quiet hint instead.
+// With a body-composition scale a neutral "Fat 23.9%" pill sits next to it
+// (the latest reading's body fat; no judgement colour).
 static void drawHomeBmi() {
   const int cy = HOME_CY + 111 + 15;               // just below the ring
   tft.fillRect(HOME_CX - 115, cy - 13, 230, 27, C_INK);
   if (!historyCount()) return;
-  char t[40];
+  char t[40], f[24] = "";
   useFont(F_I11B);
   if (setHeightCm <= 0) {
     text("Add your height in Settings for BMI", HOME_CX, cy, MC_DATUM, C_TEXT3, C_INK);
@@ -1059,10 +1137,17 @@ static void drawHomeBmi() {
   float bmi = historyLast().kg / (m * m);
   bool healthy = bmi >= 18.5f && bmi < 25.0f;    // colour only — no category text
   snprintf(t, sizeof(t), "BMI %.1f", bmi);
+  if (bodyCount() > 0) snprintf(f, sizeof(f), "Fat %.1f%%", bodyFatAt(bodyCount() - 1));
   uint16_t bg = healthy ? C_MINTDIM : C_CHIP, fg = healthy ? C_MINT : C_AMBER;
-  int w = tft.textWidth(t) + 24;
-  tft.fillSmoothRoundRect(HOME_CX - w / 2, cy - 12, w, 25, 12, bg, C_INK);
-  text(t, HOME_CX, cy + 1, MC_DATUM, fg, bg);
+  int w = tft.textWidth(t) + 24, wf = f[0] ? tft.textWidth(f) + 24 : 0, gap = f[0] ? 8 : 0;
+  int x = HOME_CX - (w + gap + wf) / 2;
+  tft.fillSmoothRoundRect(x, cy - 12, w, 25, 12, bg, C_INK);
+  text(t, x + w / 2, cy + 1, MC_DATUM, fg, bg);
+  if (f[0]) {
+    int fx = x + w + gap;
+    tft.fillSmoothRoundRect(fx, cy - 12, wf, 25, 12, C_CHIP, C_INK);
+    text(f, fx + wf / 2, cy + 1, MC_DATUM, C_TEXT2, C_CHIP);
+  }
 }
 
 static void drawHome() {
@@ -1311,6 +1396,168 @@ static void drawTrends() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// Body (body fat from a body-composition scale)
+// ════════════════════════════════════════════════════════════════════════════
+// Fat mass / lean mass / water from the smoothed weight and body-fat trends at
+// body reading j (so a day's hydration swing doesn't jump the numbers).
+static BodyComp bodyTrendComp(int j) {
+  BodyComp b;
+  int i = bodyIndex(j);
+  if (i < 0) return b;
+  float w = historyTrendAt(i), f = bodyTrendAt(j);
+  b.ok = true;
+  b.fatPct = f;
+  b.fatKg = w * f / 100;
+  b.leanKg = w - b.fatKg;
+  b.waterKg = 0.732f * b.leanKg;
+  b.waterPct = b.waterKg / w * 100;
+  return b;
+}
+
+static void signedDelta(char *out, size_t n, float d, int dec, const char *unit) {
+  float a = fabsf(d);
+  bool zero = a < (dec ? 0.05f : 0.5f);
+  snprintf(out, n, dec ? "%s%.1f%s" : "%s%.0f%s", zero ? "" : d < 0 ? "\xE2\x88\x92" : "+", a, unit);
+}
+
+static void drawBody() {
+  useFont(F_I22B);
+  text("Body fat", MAIN_X, SEG_Y + (SEG_BH + 6) / 2, ML_DATUM, C_TEXT, C_INK);
+  drawRangeControl();
+  tft.fillRect(RAIL_W, 58, SCR_W - RAIL_W, SCR_H - 58, C_INK);
+
+  const char *empty = nullptr;
+  if (!bodyProfileSet())
+    empty = "Add your height and sex in Settings \xC2\xB7 Body to see your body fat.";
+  else if (bodyCount() == 0)
+    empty = "Weigh in barefoot on a body-composition scale (Lefu CF632) to see your body fat here.";
+  if (empty) {
+    icon(IC_DROP, MAIN_X, 120, 28, C_TEXT3, C_INK);
+    useFont(F_I13);
+    textWrap(empty, MAIN_X, 164, CH_X1 - MAIN_X, 20, C_TEXT2, C_INK, 3);
+    return;
+  }
+
+  int nb = bodyCount();
+  uint32_t now = nowEpoch();
+  int days = RANGES[rangeIdx];
+  bool clocked = timeIsSet();
+  auto tsOf = [&](int j) { return historyAt(bodyIndex(j)).ts; };
+  int j0 = 0;
+  uint32_t tStart = 0;
+  if (clocked) {
+    if (days > 0) tStart = now - (uint32_t)days * 86400UL;
+    else {
+      for (int j = 0; j < nb; j++)
+        if (tsOf(j) > 1700000000UL) { tStart = tsOf(j); break; }
+      if (tStart == 0 || now - tStart < 86400) tStart = now - 7UL * 86400;
+    }
+    while (j0 < nb && tsOf(j0) < tStart) j0++;
+  } else if (days > 0 && nb > days) {
+    j0 = nb - days;
+  }
+  int m = nb - j0;
+  if (m == 0) {
+    useFont(F_I13);
+    text("No body-fat readings in this range", (CH_X0 + CH_X1) / 2, 180, MC_DATUM, C_TEXT3, C_INK);
+    return;
+  }
+
+  // Headline: the trend now + its change over the range.
+  char s[48], u[16];
+  snprintf(s, sizeof(s), "%.1f", bodyTrendLast());
+  useFont(F_O26);
+  int x = MAIN_X + text(s, MAIN_X, 84, L_BASELINE, C_TEXT, C_INK);
+  useFont(F_I13);
+  x += 4 + text("%", x + 4, 84, L_BASELINE, C_TEXT2, C_INK);
+  int jFrom = j0 > 0 ? j0 - 1 : j0;
+  float dTr = bodyTrendLast() - bodyTrendAt(jFrom);
+  if (m >= 2 || j0 > 0) {
+    signedDelta(u, sizeof(u), dTr, 1, "%");
+    if (days > 0) snprintf(s, sizeof(s), "%s in %d days", u, days);
+    else snprintf(s, sizeof(s), "%s overall", u);
+    text(s, x + 12, 84, L_BASELINE, dTr < -0.05f ? C_MINT : C_TEXT2, C_INK);
+  }
+
+  // Chart: raw body fat (faint dots) and its trend (mint line).
+  float mn = 1e9f, mx = -1e9f;
+  for (int j = j0; j < nb; j++) {
+    mn = fminf(mn, fminf(bodyFatAt(j), bodyTrendAt(j)));
+    mx = fmaxf(mx, fmaxf(bodyFatAt(j), bodyTrendAt(j)));
+  }
+  if (mx - mn < 1.0f) { float c = (mx + mn) / 2; mn = c - 0.5f; mx = c + 0.5f; }
+  float padv = (mx - mn) * 0.08f;
+  mn -= padv; mx += padv;
+  auto yOf = [&](float v) { return CH_YT + (mx - v) * (CH_YB - CH_YT) / (mx - mn); };
+  auto xOf = [&](int j) -> float {
+    if (clocked) {
+      float f = (float)((long)tsOf(j) - (long)tStart) / (float)(now - tStart);
+      return CH_X0 + clamp01(f) * (CH_X1 - CH_X0);
+    }
+    return m < 2 ? CH_X1 : CH_X0 + (float)(j - j0) * (CH_X1 - CH_X0) / (m - 1);
+  };
+  static const float STEPS[] = {0.5f, 1, 2, 5, 10};
+  float step = 10;
+  for (float st : STEPS) if ((mx - mn) / st <= 4.5f) { step = st; break; }
+  useFont(F_I10);
+  for (float g = ceilf(mn / step) * step; g <= mx; g += step) {
+    int gy = (int)(yOf(g) + 0.5f);
+    if (gy < CH_YT - 4 || gy > CH_BASE - 4) continue;
+    tft.drawFastHLine(CH_X0, gy, CH_X1 - CH_X0, C_CHIP);
+    snprintf(s, sizeof(s), step < 1 ? "%.1f%%" : "%.0f%%", g);
+    text(s, CH_X0 - 6, gy, MR_DATUM, C_TEXT3, C_INK);
+  }
+  tft.drawFastHLine(CH_X0, CH_BASE, CH_X1 - CH_X0, C_LINE);
+  uint16_t dotCol = mix(C_TEXT3, C_INK, A_RAWDOT);
+  for (int j = j0; j < nb; j++)
+    tft.fillSmoothCircle((int)xOf(j), (int)yOf(bodyFatAt(j)), 2, dotCol, C_INK);
+  for (int j = j0 + 1; j < nb; j++)
+    tft.drawWideLine(xOf(j - 1), yOf(bodyTrendAt(j - 1)), xOf(j), yOf(bodyTrendAt(j)), 2.5f,
+                     C_MINT, C_INK);
+  float ex = xOf(nb - 1), ey = yOf(bodyTrendLast());
+  tft.fillSmoothCircle((int)ex, (int)ey, 6, C_INK, C_INK);
+  tft.drawSmoothCircle((int)ex, (int)ey, 5, C_MINT, C_INK);
+  tft.fillSmoothCircle((int)ex, (int)ey, 3, C_TEXT, C_INK);
+
+  // Legend + x labels.
+  useFont(F_I10);
+  int lx = CH_X1 - text("Trend", CH_X1, 100, MR_DATUM, C_TEXT2, C_INK) - 6;
+  tft.drawWideLine(lx - 14, 100, lx, 100, 2.5f, C_MINT, C_INK);
+  lx -= 14 + 12;
+  lx -= text("Weigh-ins", lx, 100, MR_DATUM, C_TEXT2, C_INK) + 7;
+  tft.fillSmoothCircle(lx, 100, 2, dotCol, C_INK);
+  if (clocked) {
+    fmtDayMon(tStart, s, sizeof(s));
+    text(s, CH_X0, 250, TL_DATUM, C_TEXT3, C_INK);
+    text("Today", CH_X1, 250, TR_DATUM, C_TEXT3, C_INK);
+  }
+
+  // Fat mass · Lean mass · Water, with their change over the range.
+  BodyComp now_ = bodyTrendComp(nb - 1), from = bodyTrendComp(jFrom);
+  bool hasD = m >= 2 || j0 > 0;
+  const int colW = (CH_X1 - MAIN_X + 12) / 3;
+  const char *labs[3] = {"FAT MASS", "LEAN MASS", "WATER"};
+  for (int c = 0; c < 3; c++) {
+    int sx = MAIN_X + c * colW;
+    useFont(F_I10);
+    label(labs[c], sx, 266, 0, C_TEXT2, C_INK);
+    float v = c == 0 ? toDisp(now_.fatKg) : c == 1 ? toDisp(now_.leanKg) : now_.waterPct;
+    float d = c == 0 ? toDisp(now_.fatKg - from.fatKg) : c == 1 ? toDisp(now_.leanKg - from.leanKg)
+                                                        : now_.waterPct - from.waterPct;
+    snprintf(s, sizeof(s), c == 2 ? "%.0f" : "%.1f", v);
+    useFont(F_O18);
+    int vw = text(s, sx, 297, L_BASELINE, C_TEXT, C_INK);
+    useFont(F_I11);
+    text(c == 2 ? "%" : unitStr(), sx + vw + 4, 297, L_BASELINE, C_TEXT2, C_INK);
+    if (hasD) {
+      signedDelta(u, sizeof(u), d, c == 2 ? 0 : 1, c == 2 ? "%" : "");
+      bool good = c == 0 ? d < -0.05f : c == 1 ? d > 0.05f : false;
+      text(u, sx, 313, L_BASELINE, good ? C_MINT : C_TEXT3, C_INK);
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // Settings
 // ════════════════════════════════════════════════════════════════════════════
 // Tile frame: 1 px border, panel fill, optional icon disc. Returns text x.
@@ -1357,6 +1604,16 @@ static int syncStatus(char *v, size_t n) {
   }
   snprintf(v, n, "Sync now");
   return C_TEXT3;
+}
+
+// "180 cm", or "5' 11"" when the display unit is lb.
+static void fmtHeight(char *out, size_t n) {
+  if (setUnitLb) {
+    int in = (int)roundf(setHeightCm / 2.54f);
+    snprintf(out, n, "%d' %d\"", in / 12, in % 12);
+  } else {
+    snprintf(out, n, "%.0f cm", setHeightCm);
+  }
 }
 
 static void drawSettingTile(int i) {
@@ -1413,30 +1670,15 @@ static void drawSettingTile(int i) {
         icon(b ? IC_PLUS : IC_MINUS, bx + 12, y + GB_DY + 12, 16, C_TEXT, C_CHIP);
       }
     } break;
-    case MI_HEIGHT: {
-      int tx = tileFrame(i, -1);
-      useFont(F_I11);
-      text("Height \xC2\xB7 for BMI", tx, y + TILE_LAB_Y, TL_DATUM, C_TEXT2, C_PANEL);
-      if (setHeightCm <= 0) {
-        useFont(F_I15B);
-        text("Off", tx, y + TILE_VAL_Y, ML_DATUM, C_TEXT2, C_PANEL);
-      } else if (setUnitLb) {                     // feet + inches (Inter has ' and ")
-        int in = (int)roundf(setHeightCm / 2.54f);
-        snprintf(v, sizeof(v), "%d' %d\"", in / 12, in % 12);
-        useFont(F_I15B);
-        text(v, tx, y + TILE_VAL_Y, ML_DATUM, C_TEXT, C_PANEL);
-      } else {
-        snprintf(v, sizeof(v), "%.0f", setHeightCm);
-        useFont(F_O18);
-        int vw = text(v, tx, y + TILE_BASE_Y, L_BASELINE, C_TEXT, C_PANEL);
-        useFont(F_I15B);
-        text("cm", tx + vw + 4, y + TILE_BASE_Y, L_BASELINE, C_TEXT, C_PANEL);
-      }
-      for (int b = 0; b < 2; b++) {
-        int bx = x + (b ? GB_PLUS_DX : GB_MINUS_DX);
-        tft.fillSmoothRoundRect(bx, y + GB_DY, GB_W, 40, 10, C_CHIP, C_PANEL);
-        icon(b ? IC_PLUS : IC_MINUS, bx + 12, y + GB_DY + 12, 16, C_TEXT, C_CHIP);
-      }
+    case MI_HEIGHT: {                 // "Body": height (BMI) + sex (body fat); tap = edit
+      char h[16];
+      fmtHeight(h, sizeof(h));
+      if (setHeightCm <= 0 && !setSex) snprintf(v, sizeof(v), "Set up");
+      else snprintf(v, sizeof(v), "%s%s%s", setHeightCm > 0 ? h : "",
+                    setHeightCm > 0 && setSex ? " \xC2\xB7 " : "",
+                    setSex == 'm' ? "Male" : setSex == 'f' ? "Female" : "");
+      tileText(i, tileFrame(i, IC_PERSON), "Body \xC2\xB7 BMI, body fat", v,
+               setHeightCm > 0 ? C_TEXT : C_TEXT2);
     } break;
     case MI_CALIBRATE:
       tileText(i, tileFrame(i, IC_TOUCH), "Touch", "Calibrate", C_TEXT);
@@ -1546,6 +1788,9 @@ static void drawMeasure() {
 // ── Result ──────────────────────────────────────────────────────────────────
 struct ResultInfo {
   float kg;
+  float ohm;
+  BodyComp body;               // body fat etc. (ok = false: weight-only layout)
+  bool hasBodyD; float dFatPct, dFatKg, dLeanKg;   // change of the trends over ~30 days
   uint32_t ts;
   bool hasPrev; float dPrev; int prevDays;
   bool hasAvg; float dAvg;
@@ -1556,9 +1801,10 @@ static ResultInfo res;
 static int drawnBarW = -1;
 
 // Compare against history BEFORE the new reading is added.
-static void resultBegin(float kg, uint32_t ts) {
+static void resultBegin(float kg, uint32_t ts, float ohm) {
   res = {};
-  res.kg = kg; res.ts = ts;
+  res.kg = kg; res.ts = ts; res.ohm = ohm;
+  res.body = bodyComp(kg, ohm, setHeightCm, setSex);
   long today = historyDay(ts);
   for (int i = historyCount() - 1; i >= 0; i--) {
     Reading r = historyAt(i);
@@ -1577,6 +1823,26 @@ static void resultBegin(float kg, uint32_t ts) {
 static void resultFinish() {
   uint32_t now = res.ts;
   res.streak = historyStreak(now);
+  bodySync();                                   // the new reading's body fat + trend
+  int nb = bodyCount();
+  if (res.body.ok && nb >= 2) {
+    // Against the trends ~30 days ago (or the first body reading, if a week old).
+    int jA = -1;
+    if (now > 1700000000UL)
+      for (int j = nb - 1; j >= 0; j--)
+        if (historyAt(bodyIndex(j)).ts > 1700000000UL &&
+            historyAt(bodyIndex(j)).ts <= now - 30UL * 86400) { jA = j; break; }
+    if (jA < 0 && now > 1700000000UL && historyAt(bodyIndex(0)).ts > 1700000000UL &&
+        now - historyAt(bodyIndex(0)).ts >= 7UL * 86400)
+      jA = 0;
+    if (jA >= 0) {
+      BodyComp a = bodyTrendComp(jA), b = bodyTrendComp(nb - 1);
+      res.hasBodyD = true;
+      res.dFatPct = b.fatPct - a.fatPct;
+      res.dFatKg = b.fatKg - a.fatKg;
+      res.dLeanKg = b.leanKg - a.leanKg;
+    }
+  }
   int n = historyCount();
   float d30 = historyTrendLast() - historyTrendDaysAgo(30, now);
   if (isnan(d30) && n >= 2) {
@@ -1619,7 +1885,93 @@ static void drawResultBar() {
   drawnBarW = w;
 }
 
+// One of the four result tiles (2 x 2, right half).
+static void resultTile(int k, const char *lab, const char *val, const char *unit, uint16_t vc,
+                       const char *sub, uint16_t sc) {
+  const int tw = 104, th = 116;
+  int x = 252 + (k % 2) * (tw + 10), y = 18 + (k / 2) * (th + 10);
+  tft.fillSmoothRoundRect(x, y, tw, th, 14, C_TRACK, C_INK);
+  tft.fillSmoothRoundRect(x + 1, y + 1, tw - 2, th - 2, 13, C_INK, C_TRACK);
+  useFont(F_I10);
+  label(lab, x + 12, y + 12, 0, C_TEXT2, C_INK);
+  useFont(F_O26);
+  int vw = text(val, x + 12, y + 66, L_BASELINE, vc, C_INK);
+  useFont(F_I13);
+  text(unit, x + 12 + vw + 3, y + 66, L_BASELINE, C_TEXT2, C_INK);
+  useFont(F_I11);
+  textWrap(sub, x + 12, y + 80, tw - 20, 14, sc, C_INK, 2);
+}
+
+// Weigh-in with body fat: weight + fat/lean bar + 30-day change on the left,
+// Body fat / Lean mass / Water / BMI tiles on the right.
+static void drawResultBody() {
+  const BodyComp &b = res.body;
+  const int lx = 24, lw = 206;
+  char s[48], u[16], t[16];
+  icon(IC_CHECK, lx, 20, 14, C_MINT, C_INK);
+  useFont(F_I11B);
+  int w = label("SAVED", lx + 20, 21, 0, C_MINT, C_INK);
+  struct tm tm;
+  if (localTm(res.ts, tm)) {
+    snprintf(s, sizeof(s), "%02d:%02d \xC2\xB7 barefoot", tm.tm_hour, tm.tm_min);
+    useFont(F_I11);
+    text(s, lx + 20 + w + 10, 21, TL_DATUM, C_TEXT2, C_INK);
+  }
+  snprintf(s, sizeof(s), "%.1f", toDisp(res.kg));
+  heroNumber(s, unitStr(), lx + lw / 2, 104, F_O62, F_O52, F_I15B, C_TEXT, C_TEXT2, C_INK, lw);
+
+  // Fat | lean bar.
+  const int by = 124, bh = 12;
+  int fw = (int)(lw * b.fatPct / 100 + 0.5f);
+  tft.fillSmoothRoundRect(lx, by, lw, bh, 6, C_MINT, C_INK);
+  tft.fillSmoothRoundRect(lx, by, fw + 6, bh, 6, C_DASH, C_INK);
+  tft.fillRect(lx + fw, by, 6, bh, C_MINT);
+  useFont(F_I11);
+  snprintf(s, sizeof(s), "Fat %.1f %s", toDisp(b.fatKg), unitStr());
+  text(s, lx, by + bh + 6, TL_DATUM, C_TEXT2, C_INK);
+  snprintf(s, sizeof(s), "Lean %.1f %s", toDisp(b.leanKg), unitStr());
+  text(s, lx + lw, by + bh + 6, TR_DATUM, C_MINT, C_INK);
+
+  // Change of the trends since ~30 days ago (fat mass vs lean mass).
+  if (res.hasBodyD) {
+    useFont(F_I10);
+    label("SINCE A MONTH AGO", lx, 184, 0, C_TEXT3, C_INK);
+    signedDelta(u, sizeof(u), toDisp(res.dFatKg), 1, "");
+    snprintf(s, sizeof(s), "Fat %s %s", u, unitStr());
+    useFont(F_I15B);
+    int fw2 = text(s, lx, 204, TL_DATUM, res.dFatKg < -0.05f ? C_MINT : C_TEXT, C_INK);
+    signedDelta(u, sizeof(u), toDisp(res.dLeanKg), 1, "");
+    snprintf(s, sizeof(s), "Lean %s %s", u, unitStr());
+    text(s, lx + fw2 + 14, 204, TL_DATUM, C_TEXT2, C_INK);
+  } else {
+    useFont(F_I11);
+    textWrap("Weigh in barefoot most days: in a few weeks this shows whether you lose fat or muscle.",
+             lx, 186, lw, 15, C_TEXT3, C_INK, 3);
+  }
+  useFont(F_I10);
+  snprintf(s, sizeof(s), "Feet-only estimate \xC2\xB7 Tanita \xC2\xB7 %.0f ohm", res.ohm);
+  text(s, lx, 292, TL_DATUM, C_TEXT3, C_INK);
+
+  // Tiles.
+  snprintf(t, sizeof(t), "%.1f", b.fatPct);
+  if (res.hasBodyD) { signedDelta(u, sizeof(u), res.dFatPct, 1, ""); snprintf(s, sizeof(s), "%s in a month", u); }
+  else snprintf(s, sizeof(s), "first weeks");
+  resultTile(0, "BODY FAT", t, "%", C_TEXT, s, res.hasBodyD && res.dFatPct < -0.05f ? C_MINT : C_TEXT2);
+  snprintf(t, sizeof(t), "%.1f", toDisp(b.leanKg));
+  resultTile(1, "LEAN MASS", t, unitStr(), C_TEXT, "muscle, bone, water", C_TEXT3);
+  snprintf(t, sizeof(t), "%.0f", b.waterPct);
+  snprintf(s, sizeof(s), "%.1f %s", toDisp(b.waterKg), unitStr());
+  resultTile(2, "WATER", t, "%", C_TEXT, s, C_TEXT2);
+  float m = setHeightCm / 100.0f, bmi = res.kg / (m * m);
+  bool healthy = bmi >= 18.5f && bmi < 25.0f;
+  snprintf(t, sizeof(t), "%.1f", bmi);
+  resultTile(3, "BMI", t, "", healthy ? C_MINT : C_AMBER, "healthy 18.5 to 25", C_TEXT3);
+  drawnBarW = -1;
+  drawResultBar();
+}
+
 static void drawResult() {
+  if (res.body.ok) { drawResultBody(); return; }
   const int cx = 154, cy = 162;
   RingArc arcs[3] = {
       {121, 0.75f, 0, 360, C_MINT, C_MINT, A_HALO1, false},
@@ -1827,8 +2179,10 @@ static void drawSetup(const char *ap, PortalKind kind) {
 // ════════════════════════════════════════════════════════════════════════════
 static void renderContent() {   // rail content area (the rail itself stays)
   tft.fillRect(RAIL_W, 0, SCR_W - RAIL_W, SCR_H, C_INK);
+  bodySync();
   if (screen == SCR_HOME) drawHome();
   else if (screen == SCR_TRENDS) drawTrends();
+  else if (screen == SCR_BODY) drawBody();
   else drawSettings();
 }
 
@@ -1854,7 +2208,7 @@ static void macTail(const char *mac, char *out, size_t n) {   // "88:E8" style t
 static void drawPairRow(int i) {
   char key[48] = "";
   if (i < pairN)
-    snprintf(key, sizeof(key), "%s|%.1f|%d|%d", pairList[i].mac, pairList[i].kg,
+    snprintf(key, sizeof(key), "%s|%.1f|%d|%d", pairList[i].mac, pairList[i].body ? -1.0f : pairList[i].kg,
              signalBars(pairList[i].rssi), strcmp(pairList[i].mac, Scale::learnedMac()) == 0);
   else if (i == 0) snprintf(key, sizeof(key), "empty");
   if (strcmp(key, pairDrawn[i]) == 0) return;
@@ -1876,14 +2230,15 @@ static void drawPairRow(int i) {
   icon(IC_SCALE, PR_X + 12, y + 10, 18, paired ? C_MINT : C_TEXT2, C_INK);
   char t[32], tail[12];
   macTail(s.mac, tail, sizeof(tail));
-  snprintf(t, sizeof(t), "Scale %s", tail);
+  snprintf(t, sizeof(t), s.body ? "CF632 %s" : "Scale %s", tail);
   useFont(F_I15B);
   int w = text(t, PR_X + 40, y + PR_H / 2, ML_DATUM, C_TEXT, C_INK);
   if (paired) {
     useFont(F_I11B);
     label("PAIRED", PR_X + 40 + w + 10, y + PR_H / 2 - 6, 0, C_MINT, C_INK);
   }
-  snprintf(t, sizeof(t), "%.1f %s", toDisp(s.kg), unitStr());
+  if (s.body) snprintf(t, sizeof(t), "Body fat");
+  else snprintf(t, sizeof(t), "%.1f %s", toDisp(s.kg), unitStr());
   useFont(F_I13);
   text(t, PR_X + PR_W - 52, y + PR_H / 2, MR_DATUM, C_TEXT2, C_INK);
   int bars = signalBars(s.rssi);
@@ -1958,6 +2313,106 @@ static void handlePairTap(int tx, int ty) {
   closePair();
 }
 
+// ── Body profile (Settings → Body) ──────────────────────────────────────────
+// Height (BMI, body fat) and sex (body fat). Both follow the account.
+static const int PF_X = 28, PF_W = SCR_W - 56, PF_H_Y = 98, PF_S_Y = 168, PF_ROW_H = 60;
+static const int PF_BTN = 44, PF_SEG_W = 92, PF_DONE_Y = 272;
+
+static void drawProfileRow(int which) {
+  int y = which ? PF_S_Y : PF_H_Y;
+  tft.fillRect(PF_X, y, PF_W, PF_ROW_H, C_INK);
+  tft.fillSmoothRoundRect(PF_X, y, PF_W, PF_ROW_H, 14, C_TRACK, C_INK);
+  tft.fillSmoothRoundRect(PF_X + 1, y + 1, PF_W - 2, PF_ROW_H - 2, 13, C_PANEL, C_TRACK);
+  useFont(F_I11);
+  text(which ? "Sex \xC2\xB7 for body fat" : "Height \xC2\xB7 for BMI and body fat", PF_X + 16, y + 10,
+       TL_DATUM, C_TEXT2, C_PANEL);
+  if (!which) {
+    char h[16];
+    fmtHeight(h, sizeof(h));
+    useFont(F_I15B);
+    text(setHeightCm > 0 ? h : "Not set", PF_X + 16, y + 40, ML_DATUM,
+         setHeightCm > 0 ? C_TEXT : C_TEXT2, C_PANEL);
+    for (int b = 0; b < 2; b++) {
+      int bx = PF_X + PF_W - 10 - PF_BTN - (b ? 0 : PF_BTN + 8);
+      tft.fillSmoothRoundRect(bx, y + 8, PF_BTN, PF_BTN, 11, C_CHIP, C_PANEL);
+      icon(b ? IC_PLUS : IC_MINUS, bx + 14, y + 8 + 14, 16, C_TEXT, C_CHIP);
+    }
+  } else {
+    static const char *N[2] = {"Male", "Female"};
+    for (int b = 0; b < 2; b++) {
+      bool on = setSex == (b ? 'f' : 'm');
+      int bx = PF_X + PF_W - 10 - (2 - b) * PF_SEG_W - (b ? 0 : 6);
+      uint16_t bg = on ? C_MINTDIM : C_CHIP;
+      tft.fillSmoothRoundRect(bx, y + 8, PF_SEG_W, PF_BTN, 11, bg, C_PANEL);
+      useFont(F_I15B);
+      text(N[b], bx + PF_SEG_W / 2, y + 8 + PF_BTN / 2, MC_DATUM, on ? C_MINT : C_TEXT2, bg);
+    }
+    if (!setSex) {
+      useFont(F_I15B);
+      text("Not set", PF_X + 16, y + 40, ML_DATUM, C_TEXT2, C_PANEL);
+    }
+  }
+}
+
+static void drawProfile() {
+  tft.fillRect(0, 0, SCR_W, SCR_H, C_INK);
+  useFont(F_I11B);
+  label("SETTINGS \xC2\xB7 BODY", PF_X, 22, 0, C_MINT, C_INK);
+  useFont(F_I22B);
+  text("Your body", PF_X, 40, TL_DATUM, C_TEXT, C_INK);
+  useFont(F_I13);
+  text("Saved to your account and shared by your devices.", PF_X, 72, TL_DATUM, C_TEXT2, C_INK);
+  drawProfileRow(0);
+  drawProfileRow(1);
+  useFont(F_I11);
+  textWrap("Body fat needs a barefoot weigh-in on a body-composition scale (Lefu CF632). "
+           "It's an estimate (Tanita equation): follow its trend.",
+           PF_X, 236, PF_W, 15, C_TEXT3, C_INK, 2);
+  tft.fillSmoothRoundRect(PF_X, PF_DONE_Y, 110, 36, 10, C_CHIP, C_INK);
+  useFont(F_I15B);
+  text("Done", PF_X + 55, PF_DONE_Y + 18, MC_DATUM, C_TEXT, C_CHIP);
+}
+
+static void openProfile() {
+  mode = MODE_PROFILE;
+  dirty = true;
+}
+
+static void handleProfileTap(int tx, int ty) {
+  if (ty >= PF_DONE_Y - 6) {
+    if (tx < PF_X + 110 + 6) {                    // Done
+      mode = MODE_RAIL;
+      screen = SCR_SETTINGS;
+      dirty = true;
+    }
+    return;
+  }
+  if (ty >= PF_H_Y && ty < PF_H_Y + PF_ROW_H) {   // height -/+ (1 cm, or 1 inch in lb)
+    int plusX = PF_X + PF_W - 10 - PF_BTN, minusX = plusX - PF_BTN - 8;
+    bool plus = tx >= plusX - 4, minus = !plus && tx >= minusX - 4 && tx < minusX + PF_BTN + 4;
+    if (!plus && !minus) return;
+    if (setHeightCm <= 0) {
+      setHeightCm = 170;                          // sensible starting point
+    } else if (setUnitLb) {
+      int in = (int)roundf(setHeightCm / 2.54f) + (plus ? 1 : -1);
+      setHeightCm = in * 2.54f;
+    } else {
+      setHeightCm = roundf(setHeightCm) + (plus ? 1 : -1);
+    }
+    if (setHeightCm < 100) setHeightCm = 100;
+    if (setHeightCm > 230) setHeightCm = 230;
+    settingsSave();
+    drawProfileRow(0);
+  } else if (ty >= PF_S_Y && ty < PF_S_Y + PF_ROW_H) {   // Male | Female
+    int fX = PF_X + PF_W - 10 - PF_SEG_W, mX = fX - PF_SEG_W - 6;
+    char want = tx >= fX - 3 ? 'f' : (tx >= mX - 3 && tx < mX + PF_SEG_W + 3) ? 'm' : 0;
+    if (!want || want == setSex) return;
+    setSex = want;
+    settingsSave();
+    drawProfileRow(1);
+  }
+}
+
 // ── Account (Settings → Account) ────────────────────────────────────────────
 // Signed in: email + sync state, Sync now / Sign out (tap twice). Signed out:
 // Sign in opens the phone setup page with only the account fields.
@@ -2027,6 +2482,7 @@ static bool settingsSync(bool accountWins) {
     setSound = c.sound;
     setGoalKg = c.goalKg;
     setHeightCm = c.heightCm;
+    setSex = c.sex;
     setUpdated = c.updated;
     setDirty = false;
     settingsStore();
@@ -2039,6 +2495,7 @@ static bool settingsSync(bool accountWins) {
     s.sound = setSound;
     s.goalKg = setGoalKg;
     s.heightCm = setHeightCm;
+    s.sex = setSex;
     s.updated = setUpdated ? setUpdated : (timeIsSet() ? (uint32_t)nowEpoch() : 0);
     if (cloudPushSettings(s)) {
       setUpdated = s.updated;
@@ -2131,6 +2588,7 @@ static void handleAccountTap(int tx, int ty) {
     // The personal settings leave with the account (units / sound stay).
     setGoalKg = 0;
     setHeightCm = HEIGHT_DEFAULT_CM;
+    setSex = 0;
     setUpdated = 0;
     setDirty = false;
     settingsStore();
@@ -2157,6 +2615,7 @@ static void render() {          // whole screen for the current mode
     case MODE_PAIR: drawPair(); break;
     case MODE_ACCOUNT: drawAccount(); break;
     case MODE_FIRMWARE: drawFirmware(); break;
+    case MODE_PROFILE: drawProfile(); break;
   }
 }
 
@@ -2235,21 +2694,22 @@ static void displaySleep() {
 
 // Show a final reading on the Result screen; save = store + queue it for sync
 // (false for a repeat of the reading just saved: shown again, not stored twice).
-static void recordStable(float kg, bool save = true) {
+static void recordStable(float kg, bool save = true, float ohm = 0) {
   // On an estimated clock it stays undated, to get its real time from NTP later.
   uint32_t ts = clockTrusted() ? (uint32_t)nowEpoch() : 0;
-  resultBegin(kg, ts);
+  resultBegin(kg, ts, ohm);
   if (save) {
-    historyAdd(ts, kg);
-    cloudQueue(ts, kg);   // queue for the account upload (flushed when idle)
+    historyAdd(ts, kg, ohm);
+    cloudQueue(ts, kg, ohm);   // queue for the account upload (flushed when idle)
   }
   resultFinish();
   liveKg = kg;
   liveState = 2;
   ledGreenUntil = millis() + 5000;
   buzzerAccept();
-  Serial.printf("[ui] %s %.2f kg trend=%.2f streak=%d\n", save ? "stored" : "shown (repeat)",
-                kg, historyTrendLast(), res.streak);
+  Serial.printf("[ui] %s %.2f kg %.1f ohm fat=%.1f%% trend=%.2f streak=%d\n",
+                save ? "stored" : "shown (repeat)", kg, ohm, res.body.ok ? res.body.fatPct : 0.0f,
+                historyTrendLast(), res.streak);
   resultUntil = millis() + RESULT_SHOW_MS;
   enterMode(MODE_RESULT);
 }
@@ -2595,28 +3055,9 @@ static void handleSettingsTap(int tx, int ty) {
       settingsSave();
       drawSettingTile(MI_GOAL);
     } break;
-    case MI_HEIGHT: {
-      // 1 cm steps (1 inch in lb mode); tapping the label clears it (BMI hidden).
-      int dx = tx - tileX(i);
-      bool minus = dx >= GB_MINUS_DX - 3 && dx < GB_MINUS_DX + GB_W + 3;
-      bool plus  = dx >= GB_PLUS_DX - 3;
-      if (minus || plus) {
-        if (setHeightCm <= 0) {
-          setHeightCm = 170;                                   // sensible starting point
-        } else if (setUnitLb) {
-          int in = (int)roundf(setHeightCm / 2.54f) + (plus ? 1 : -1);
-          setHeightCm = in * 2.54f;
-        } else {
-          setHeightCm = roundf(setHeightCm) + (plus ? 1 : -1);
-        }
-        if (setHeightCm < 100) setHeightCm = 100;
-        if (setHeightCm > 230) setHeightCm = 230;
-      } else {
-        setHeightCm = 0;
-      }
-      settingsSave();
-      drawSettingTile(MI_HEIGHT);
-    } break;
+    case MI_HEIGHT:
+      openProfile();                         // height + sex
+      break;
     case MI_CALIBRATE:
       runCalibrate(); break;
     case MI_SCALE:
@@ -2673,7 +3114,7 @@ static void handleTap(int tx, int ty) {
         bool no = tx >= CB_L_X && tx <= CB_L_X + CB_W;
         if (!yes && !no) return;
         pendingUntil = 0;
-        if (yes) { recordStable(pendingKg); return; }
+        if (yes) { recordStable(pendingKg, true, pendingOhm); return; }
         mode = MODE_RAIL;
         screen = SCR_HOME;
         dirty = true;
@@ -2690,24 +3131,28 @@ static void handleTap(int tx, int ty) {
     case MODE_FIRMWARE:
       handleFirmwareTap(tx, ty);
       return;
+    case MODE_PROFILE:
+      handleProfileTap(tx, ty);
+      return;
   }
 
   // Rail → switch screen.
   if (tx < RAIL_W) {
     int i = (ty - RAIL_BTN_Y0 + RAIL_BTN_PITCH - RAIL_BTN_H) / RAIL_BTN_PITCH;
     int by = RAIL_BTN_Y0 + i * RAIL_BTN_PITCH;
-    if (i >= 0 && i <= 2 && ty >= by - 4 && ty <= by + RAIL_BTN_H + 4 && i != screen)
+    if (i >= 0 && i < SCR_COUNT && ty >= by - 4 && ty <= by + RAIL_BTN_H + 4 && i != screen)
       goRailScreen(i);
     return;
   }
 
-  if (screen == SCR_TRENDS) {
+  if (screen == SCR_TRENDS || screen == SCR_BODY) {   // one range for both charts
     if (ty >= SEG_Y && ty <= SEG_Y + SEG_BH + 10 && tx >= SEG_X) {
       int i = (tx - SEG_X - 3) / SEG_BW;
       if (i > 3) i = 3;
       if (i >= 0 && i != rangeIdx) {
         rangeIdx = i;
-        drawTrends();                // content only
+        if (screen == SCR_TRENDS) drawTrends();   // content only
+        else drawBody();
       }
     }
   } else if (screen == SCR_SETTINGS) {
@@ -2799,8 +3244,9 @@ void setup() {
   weightQ = xQueueCreate(16, sizeof(WEvt));
   statusQ = xQueueCreate(8, sizeof(SEvt));
   Scale::setLearnedMac(savedScaleMac.c_str());
-  Scale::setWeightCallback([](float kg, bool st) {
-    WEvt e{kg, st};
+  bodySync();                   // body fat for the stored history; the scale gets the profile
+  Scale::setWeightCallback([](float kg, bool st, float ohm) {
+    WEvt e{kg, st, ohm};
     xQueueSend(weightQ, &e, 0);
   });
   Scale::setStatusCallback([](const char *s) {
@@ -2832,6 +3278,7 @@ static long lastDay = -2;
 
 void loop() {
   mainTick = millis();   // feed the watchdog
+  bodySync();            // body fat follows history / height / sex changes
   // Running normally for 30 s: keep this firmware (an update that crashes or
   // restarts before this point is rolled back by the bootloader).
   if (millis() > 30000) otaConfirmHealthy();
@@ -2873,8 +3320,8 @@ void loop() {
         struct tm tm;
         char d[24] = "unclocked";
         if (localTm(t, tm)) strftime(d, sizeof(d), "%Y-%m-%d %H:%M", &tm);
-        Serial.printf("[hist] %3d ts=%lu %s kg=%.2f trend=%.2f\n", i, (unsigned long)r.ts, d,
-                      r.kg, historyTrendAt(i));
+        Serial.printf("[hist] %3d ts=%lu %s kg=%.2f ohm=%.1f trend=%.2f\n", i,
+                      (unsigned long)r.ts, d, r.kg, r.ohm, historyTrendAt(i));
         mainTick = millis();
       }
     }
@@ -2938,12 +3385,13 @@ void loop() {
     uint32_t sinceLast = (timeIsSet() && historyCount()) ? nowEpoch() - historyLast().ts : 9999;
     bool repeat = we.stable && sinceLast < 60 && fabsf(we.kg - historyLast().kg) < 0.15f;
     if (repeat) {
-      recordStable(we.kg, false);
+      recordStable(we.kg, false, we.ohm);
     } else if (we.stable) {
       if (validateReading(we.kg)) {
-        recordStable(we.kg);                     // accepted → store + sync + Result
+        recordStable(we.kg, true, we.ohm);       // accepted → store + sync + Result
       } else {
         pendingKg = we.kg;                       // rejected → await confirmation
+        pendingOhm = we.ohm;
         pendingUntil = millis() + REJECT_CONFIRM_MS;
         liveState = 0;                           // nothing saved (Yes, log it saves)
         buzzerReject();
@@ -3046,7 +3494,8 @@ void loop() {
     }
     if (millis() - lastWakeMs > PAIR_MS) closePair();
   }
-  if ((mode == MODE_ACCOUNT || mode == MODE_FIRMWARE) && millis() - lastWakeMs > 120000) {
+  if ((mode == MODE_ACCOUNT || mode == MODE_FIRMWARE || mode == MODE_PROFILE) &&
+      millis() - lastWakeMs > 120000) {
     mode = MODE_RAIL;
     screen = SCR_HOME;
     dirty = true;
@@ -3054,7 +3503,8 @@ void loop() {
 
   // Sleep the display after inactivity — never mid weigh-in / result / prompt.
   bool holdAwake = mode == MODE_MEASURE || mode == MODE_RESULT || mode == MODE_CONFIRM ||
-                   mode == MODE_PAIR || mode == MODE_ACCOUNT || mode == MODE_FIRMWARE;
+                   mode == MODE_PAIR || mode == MODE_ACCOUNT || mode == MODE_FIRMWARE ||
+                   mode == MODE_PROFILE;
   if (displayOn && !holdAwake && millis() - lastWakeMs > DISPLAY_TIMEOUT_MS)
     displaySleep();
 

@@ -12,6 +12,20 @@ How to use it:
 
 ## Unreleased
 
+- Body fat: the mirror now reads the Lefu CF632BLE body-composition scale (the
+  "Unique Health" app's scale) as well as the OKOK one. Pair it in Settings →
+  Scale and weigh in barefoot. Body fat is estimated from the scale's impedance
+  with the published Tanita equation; lean mass and water follow from it. Set
+  your height and sex in the new Settings → Body screen.
+- New Body screen (rail): the body-fat trend over 14 days to a year, with fat
+  mass, lean mass and water and how they changed: are you losing fat or muscle?
+- A barefoot weigh-in on the CF632 shows a body-composition result: weight, a
+  fat/lean bar, the change in fat and lean mass over the last month, and body
+  fat, lean mass, water and BMI.
+- Home shows a "Fat" pill next to BMI, and the body-fat trend in place of the
+  30-day weight line once there are body-fat readings.
+- Impedance and sex sync with your account. The Firestore rules must be
+  updated (cloud/firestore.rules) before these readings can upload.
 - The clock now survives a power cut: the time is saved hourly and restored at
   startup, so quiet hours keep working without Wi-Fi. It is behind by the length
   of the outage until the real time arrives from the internet, and shows in amber

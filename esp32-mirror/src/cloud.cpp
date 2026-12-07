@@ -211,21 +211,32 @@ static bool pendingFileExists() {
 // A reading taken before the clock was set (ts 0) is queued as "0,kg,ms,boot":
 // millis() when it was taken + this boot's id. Once NTP sets the clock in the
 // same boot it gets its real time; from an earlier boot, an estimate.
+// A reading with impedance (body-composition scale) adds it as the last field:
+// "ts,kg,ohm" / "0,kg,ms,boot,ohm" (older lines without it still read).
 static uint32_t bootId() {
   static uint32_t id = 0;
   while (!id) id = esp_random();
   return id;
 }
 
-void cloudQueue(uint32_t ts, float kg) {
+static void writeLine(File &f, uint32_t ts, float kg, uint32_t ms, uint32_t boot, float ohm) {
+  if (ts || !boot) {
+    if (ohm > 0) f.printf("%u,%.2f,%.1f\n", (unsigned)ts, kg, ohm);
+    else f.printf("%u,%.2f\n", (unsigned)ts, kg);
+  } else {
+    if (ohm > 0) f.printf("0,%.2f,%lu,%lu,%.1f\n", kg, (unsigned long)ms, (unsigned long)boot, ohm);
+    else f.printf("0,%.2f,%lu,%lu\n", kg, (unsigned long)ms, (unsigned long)boot);
+  }
+}
+
+void cloudQueue(uint32_t ts, float kg, float ohm) {
   int before = cloudPendingCount();
   File f = LittleFS.open(PENDING_FILE, "a");
   if (!f) {
     Serial.println("[cloud] queue open failed");
     return;
   }
-  if (ts) f.printf("%u,%.2f\n", (unsigned)ts, kg);
-  else f.printf("0,%.2f,%lu,%lu\n", kg, (unsigned long)millis(), (unsigned long)bootId());
+  writeLine(f, ts, kg, ts ? 0 : millis(), ts ? 0 : bootId(), ohm);
   f.close();
   s_pending = before + 1;
   Serial.printf("[cloud] queued %.2f kg (pending=%d)\n", kg, s_pending);
@@ -249,7 +260,7 @@ int cloudPendingCount() {
 // Nothing uploads while signed out (readings wait in the queue for an account).
 bool cloudHasPending() { return cloudConfigured() && cloudPendingCount() > 0; }
 
-struct Pending { uint32_t ts, ms, boot; float kg; };
+struct Pending { uint32_t ts, ms, boot; float kg, ohm; };
 static const int MAXQ = 64;
 
 static int readQueue(Pending *q) {
@@ -263,11 +274,19 @@ static int readQueue(Pending *q) {
     int c = line.indexOf(',');
     if (c < 0) continue;
     Pending &p = q[n++];
+    p = {};
     p.ts = (uint32_t)line.substring(0, c).toInt();
     p.kg = line.substring(c + 1).toFloat();
     int c2 = line.indexOf(',', c + 1), c3 = c2 < 0 ? -1 : line.indexOf(',', c2 + 1);
-    p.ms = c3 < 0 ? 0 : (uint32_t)strtoul(line.substring(c2 + 1, c3).c_str(), nullptr, 10);
-    p.boot = c3 < 0 ? 0 : (uint32_t)strtoul(line.substring(c3 + 1).c_str(), nullptr, 10);
+    if (p.ts) {                                     // "ts,kg[,ohm]"
+      if (c2 >= 0) p.ohm = line.substring(c2 + 1).toFloat();
+    } else if (c3 >= 0) {                           // "0,kg,ms,boot[,ohm]"
+      int c4 = line.indexOf(',', c3 + 1);
+      p.ms = (uint32_t)strtoul(line.substring(c2 + 1, c3).c_str(), nullptr, 10);
+      p.boot = (uint32_t)strtoul(line.substring(c3 + 1, c4 < 0 ? line.length() : c4).c_str(),
+                                 nullptr, 10);
+      if (c4 >= 0) p.ohm = line.substring(c4 + 1).toFloat();
+    }
   }
   f.close();
   return n;
@@ -279,11 +298,7 @@ static void writeQueue(const Pending *q, int n) {
   } else {
     File f = LittleFS.open(PENDING_FILE, "w");
     if (f) {
-      for (int i = 0; i < n; i++) {
-        if (q[i].ts || !q[i].boot) f.printf("%u,%.2f\n", (unsigned)q[i].ts, q[i].kg);
-        else f.printf("0,%.2f,%lu,%lu\n", q[i].kg, (unsigned long)q[i].ms,
-                      (unsigned long)q[i].boot);
-      }
+      for (int i = 0; i < n; i++) writeLine(f, q[i].ts, q[i].kg, q[i].ms, q[i].boot, q[i].ohm);
       f.close();
     }
   }
@@ -326,7 +341,8 @@ int cloudFlush() {
     int nw = 0;
     for (int i = 0; i < nq; i++) {
       if (!q[i].ts || q[i].kg <= 0) continue;
-      char at[24], w[360];
+      char at[24], w[400], ohm[40] = "";
+      if (q[i].ohm > 0) snprintf(ohm, sizeof(ohm), ",\"ohm\":{\"doubleValue\":%.1f}", q[i].ohm);
       time_t t = q[i].ts;
       struct tm tm;
       gmtime_r(&t, &tm);
@@ -335,8 +351,9 @@ int cloudFlush() {
                "%s{\"update\":{\"name\":\"projects/" FIREBASE_PROJECT_ID
                "/databases/(default)/documents/users/%s/readings/%u\",\"fields\":{"
                "\"ts\":{\"integerValue\":\"%u\"},\"at\":{\"timestampValue\":\"%s\"},"
-               "\"kg\":{\"doubleValue\":%.2f},\"src\":{\"stringValue\":\"device\"}}}}",
-               nw ? "," : "", s_uid.c_str(), (unsigned)q[i].ts, (unsigned)q[i].ts, at, q[i].kg);
+               "\"kg\":{\"doubleValue\":%.2f}%s,\"src\":{\"stringValue\":\"device\"}}}}",
+               nw ? "," : "", s_uid.c_str(), (unsigned)q[i].ts, (unsigned)q[i].ts, at, q[i].kg,
+               ohm);
       body += w;
       nw++;
     }
@@ -380,10 +397,10 @@ int cloudPull() {
   String pageToken;
   bool ok = true;
   do {
-    // Ordered by document id = epoch, oldest first; only the kg field. Small
+    // Ordered by document id = epoch, oldest first; only kg (+ impedance). Small
     // pages: a big response doesn't fit in RAM next to BLE + TLS and arrives cut
     // short (losing the nextPageToken at its end = a silently partial history).
-    String url = docsUrl() + "/users/" + s_uid + "/readings?pageSize=20&mask.fieldPaths=kg";
+    String url = docsUrl() + "/users/" + s_uid + "/readings?pageSize=20&mask.fieldPaths=kg&mask.fieldPaths=ohm";
     if (pageToken.length()) url += "&pageToken=" + pageToken;
     String r;
     int code = request("GET", url, "", r);
@@ -401,7 +418,23 @@ int cloudPull() {
       v = r.indexOf(':', v) + 1;
       while (v < (int)r.length() && (r[v] == ' ' || r[v] == '"')) v++;
       float kg = r.substring(v, v + 12).toFloat();
-      if (ts && kg > 0) { out.printf("%u,%.2f\n", (unsigned)ts, kg); n++; }
+      // Impedance, if this document has one (it ends where the next one starts).
+      int next = r.indexOf("/readings/", p + 10);
+      int o = r.indexOf("\"ohm\"", p);
+      float ohm = 0;
+      if (o >= 0 && (next < 0 || o < next)) {
+        int ov = r.indexOf("Value\"", o);
+        if (ov >= 0) {
+          ov = r.indexOf(':', ov) + 1;
+          while (ov < (int)r.length() && (r[ov] == ' ' || r[ov] == '"')) ov++;
+          ohm = r.substring(ov, ov + 12).toFloat();
+        }
+      }
+      if (ts && kg > 0) {
+        if (ohm > 0) out.printf("%u,%.2f,%.1f\n", (unsigned)ts, kg, ohm);
+        else out.printf("%u,%.2f\n", (unsigned)ts, kg);
+        n++;
+      }
     }
     pageToken = jsonStr(r, "nextPageToken");
   } while (pageToken.length() && ++pages < 100);   // up to 2000 readings
@@ -411,7 +444,10 @@ int cloudPull() {
   if (ok) {   // keep readings not uploaded yet, so they don't vanish from the log
     static Pending q[MAXQ];
     int nq = readQueue(q);
-    for (int i = 0; i < nq; i++) out.printf("%u,%.2f\n", (unsigned)q[i].ts, q[i].kg);
+    for (int i = 0; i < nq; i++) {
+      if (q[i].ohm > 0) out.printf("%u,%.2f,%.1f\n", (unsigned)q[i].ts, q[i].kg, q[i].ohm);
+      else out.printf("%u,%.2f\n", (unsigned)q[i].ts, q[i].kg);
+    }
   }
   out.close();
   if (!ok) { LittleFS.remove("/history.tmp"); return -1; }
@@ -427,7 +463,7 @@ static String settingsUrl() { return docsUrl() + "/users/" + s_uid + "/settings/
 
 bool cloudPushSettings(const UserSettings &s) {
   if (!cloudConfigured() || !wifiConnect(12000) || !ensureToken()) return false;
-  char at[24], body[420];
+  char at[24], body[480];
   time_t t = s.updated;
   struct tm tm;
   gmtime_r(&t, &tm);
@@ -435,10 +471,11 @@ bool cloudPushSettings(const UserSettings &s) {
   snprintf(body, sizeof(body),
            "{\"fields\":{\"unit\":{\"stringValue\":\"%s\"},\"sound\":{\"integerValue\":\"%d\"},"
            "\"goalKg\":{\"doubleValue\":%.2f},"
-           "\"heightCm\":{\"doubleValue\":%.1f},\"updatedTs\":{\"integerValue\":\"%u\"},"
+           "\"heightCm\":{\"doubleValue\":%.1f},\"sex\":{\"stringValue\":\"%s\"},"
+           "\"updatedTs\":{\"integerValue\":\"%u\"},"
            "\"updatedAt\":{\"timestampValue\":\"%s\"}}}",
            s.lb ? "lb" : "kg", s.sound, s.goalKg, s.heightCm,
-           (unsigned)s.updated, at);
+           s.sex == 'm' ? "m" : s.sex == 'f' ? "f" : "", (unsigned)s.updated, at);
   String r;
   int code = request("PATCH", settingsUrl(), body, r);   // creates or replaces
   Serial.printf("[cloud] settings upload: HTTP %d %s\n", code, jsonStr(r, "message").c_str());
@@ -473,6 +510,8 @@ bool cloudPullSettings(UserSettings &s, bool &found) {
   s.sound = constrain(fieldValue(r, "sound").toInt(), 0, 3);
   s.goalKg = fieldValue(r, "goalKg").toFloat();
   s.heightCm = fieldValue(r, "heightCm").toFloat();
+  String sex = fieldValue(r, "sex");
+  s.sex = sex == "m" ? 'm' : sex == "f" ? 'f' : 0;
   s.updated = (uint32_t)strtoul(fieldValue(r, "updatedTs").c_str(), nullptr, 10);
   return true;
 }

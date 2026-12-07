@@ -15,11 +15,11 @@ static int head = 0;    // index of oldest entry when full (ring buffer start)
 static float trend[HISTORY_MAX];  // EWMA per reading, logical order (0 = oldest)
 static bool s_undated = false;    // the log holds readings waiting for a date
 
-static void ringPush(uint32_t ts, float kg) {
+static void ringPush(uint32_t ts, float kg, float ohm) {
   if (count < HISTORY_MAX) {
-    ring[count++] = {ts, kg};
+    ring[count++] = {ts, kg, ohm};
   } else {
-    ring[head] = {ts, kg};
+    ring[head] = {ts, kg, ohm};
     head = (head + 1) % HISTORY_MAX;
   }
 }
@@ -68,9 +68,12 @@ void historyReload() {
       if (line.isEmpty()) continue;
       int comma = line.indexOf(',');
       if (comma < 0) continue;
+      // "ts,kg" or "ts,kg,ohm" (a reading from a body-composition scale)
       uint32_t ts = (uint32_t)line.substring(0, comma).toInt();
       float kg = line.substring(comma + 1).toFloat();
-      if (kg > 0) ringPush(ts, kg);
+      int c2 = line.indexOf(',', comma + 1);
+      float ohm = c2 > 0 ? line.substring(c2 + 1).toFloat() : 0;
+      if (kg > 0) ringPush(ts, kg, ohm > 0 ? ohm : 0);
     }
     f.close();
   }
@@ -117,7 +120,8 @@ static void rewriteFile() {
   if (!f) return;
   for (int i = 0; i < count; i++) {
     Reading r = ringGet(i);
-    f.printf("%u,%.2f\n", (unsigned)r.ts, r.kg);
+    if (r.ohm > 0) f.printf("%u,%.2f,%.1f\n", (unsigned)r.ts, r.kg, r.ohm);
+    else f.printf("%u,%.2f\n", (unsigned)r.ts, r.kg);
   }
   f.close();
   if (!LittleFS.rename(tmp, PATH)) {
@@ -172,7 +176,7 @@ void historyClear() {
   s_unclockedMs = 0;
 }
 
-void historyAdd(uint32_t ts, float kg) {
+void historyAdd(uint32_t ts, float kg, float ohm) {
   s_unclockedMs = ts ? 0 : (millis() ? millis() : 1);
   if (!ts) s_undated = true;
   // One reading per day: a same-day weigh-in replaces the day's entry, keeping
@@ -181,17 +185,18 @@ void historyAdd(uint32_t ts, float kg) {
   if (count > 0) replaceLast = sameDay(ringGet(count - 1).ts, ts);
   if (replaceLast) {
     int idx = (count < HISTORY_MAX) ? (count - 1) : ((head + count - 1) % HISTORY_MAX);
-    ring[idx] = {ts, kg};
+    ring[idx] = {ts, kg, ohm};
     rewriteFile();
     computeTrend();
     Serial.printf("[hist] ~updated today's reading %.2f kg (count=%d)\n", kg, count);
     return;
   }
-  ringPush(ts, kg);
+  ringPush(ts, kg, ohm);
   computeTrend();
   File f = LittleFS.open(PATH, "a");
   if (f) {
-    f.printf("%u,%.2f\n", (unsigned)ts, kg);
+    if (ohm > 0) f.printf("%u,%.2f,%.1f\n", (unsigned)ts, kg, ohm);
+    else f.printf("%u,%.2f\n", (unsigned)ts, kg);
     f.close();
   }
   Serial.printf("[hist] +reading %.2f kg @ %u (count=%d)\n", kg, (unsigned)ts,
@@ -366,7 +371,10 @@ int historySeedDemo(uint32_t now) {
     if (historyDay(ts) > lastDay) continue;
     float f01 = (float)d / DAYS;                      // 1 = oldest
     float kg = endKg + 4.6f * f01 + 0.35f * sinf(d * 0.9f) + noise;
-    f.printf("%u,%.2f\n", (unsigned)ts, kg);
+    // Impedance as a body-composition scale would read it: rises a little as
+    // fat drops, with day-to-day hydration noise (shows the Body screen).
+    float ohm = 455.0f + 18.0f * (1 - f01) + 12.0f * sinf(d * 1.7f) + (rnd() - 0.5f) * 16.0f;
+    f.printf("%u,%.2f,%.1f\n", (unsigned)ts, kg, ohm);
     added++;
   }
   f.print(real);
